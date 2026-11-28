@@ -552,9 +552,11 @@ func (s *PPPPService) epoch() uint64 {
 }
 
 // connectTimeout is how long WorkerRun waits for the initial PPPP handshake
-// (PunchPkt → StateConnected) before giving up and restarting.
-// Python's pppp_open uses a 10-second deadline for the same wait.
-const connectTimeout = 10 * time.Second
+// (PunchPkt → StateConnected) before giving up and restarting, and also the
+// grace window given to a connection that drops back to non-Connected after
+// having connected once. Python's pppp_open uses a 10-second deadline for
+// the initial wait. var, not const, so tests can shrink it.
+var connectTimeout = 10 * time.Second
 
 // WorkerRun blocks while PPPP is running and dispatches XZYH payloads.
 func (s *PPPPService) WorkerRun(ctx context.Context) error {
@@ -572,7 +574,8 @@ func (s *PPPPService) WorkerRun(ctx context.Context) error {
 	defer ticker.Stop()
 
 	connectDeadline := time.Now().Add(connectTimeout)
-	ipPersisted := false // persist discovered IP once per connection
+	ipPersisted := false  // persist discovered IP once per connection
+	wasConnected := false // true once StateConnected has been observed
 
 	for {
 		select {
@@ -588,15 +591,36 @@ func (s *PPPPService) WorkerRun(ctx context.Context) error {
 			return ErrServiceRestartSignal
 		case <-ticker.C:
 			if cli.State() != ppppclient.StateConnected {
-				// Not yet connected — wait for PunchPkt handshake to complete.
-				// Python waits up to 10 s for StateConnected; we do the same.
+				if !wasConnected {
+					// Not yet connected — wait for PunchPkt handshake to complete.
+					// Python waits up to 10 s for StateConnected; we do the same.
+					if time.Now().After(connectDeadline) {
+						s.log.Warn("ppppservice: connection timeout, restarting")
+						return ErrServiceRestartSignal
+					}
+					continue
+				}
+				// We were connected and the state just dropped. Give the
+				// connection a fresh grace window to recover (e.g. a brief
+				// flicker under heavy UDP load) instead of restarting on the
+				// very next tick — connectDeadline was zeroed below on the
+				// earlier transition to Connected, and a zero time.Time is
+				// always "after" time.Now(), which previously caused an
+				// instant restart loop on any post-connect state flicker.
+				if connectDeadline.IsZero() {
+					connectDeadline = time.Now().Add(connectTimeout)
+					continue
+				}
 				if time.Now().After(connectDeadline) {
-					s.log.Warn("ppppservice: connection timeout, restarting")
+					s.log.Warn("ppppservice: connection lost after handshake, restarting")
 					return ErrServiceRestartSignal
 				}
 				continue
 			}
-			// Once connected, reset deadline (not used further, but clean).
+			wasConnected = true
+			// Once connected, reset deadline so a future disconnect gets a
+			// fresh grace window (see the IsZero check above) rather than
+			// reusing this now-stale deadline.
 			connectDeadline = time.Time{}
 			// Persist discovered printer IP on first successful connection.
 			// Guard: only persist valid unicast IPs — never broadcast/loopback/unspecified.

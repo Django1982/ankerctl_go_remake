@@ -253,6 +253,86 @@ func TestPPPPService_HandshakeTransitionToConnected(t *testing.T) {
 	}
 }
 
+func TestPPPPService_PostConnectFlickerRecovers(t *testing.T) {
+	// Regression test: once StateConnected has been observed, WorkerRun used
+	// to zero connectDeadline permanently. A brief flicker back to a
+	// non-Connected state (e.g. under heavy UDP load) then hit a zero
+	// time.Time deadline, which is always "in the past", causing an instant
+	// restart instead of a grace period. Verify a short flicker that
+	// recovers within connectTimeout does NOT trigger a restart.
+	orig := connectTimeout
+	connectTimeout = 200 * time.Millisecond
+	defer func() { connectTimeout = orig }()
+
+	fake := newFakePPPPConn()
+	fake.state = ppppclient.StateConnected
+	fake.runDelay = 2 * time.Second // keep Run alive for the test duration
+
+	svc := newTestPPPPService(fake)
+	if err := svc.WorkerStart(); err != nil {
+		t.Fatalf("WorkerStart: %v", err)
+	}
+	defer svc.WorkerStop()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		fake.setState(ppppclient.StateConnecting) // brief flicker
+		time.Sleep(20 * time.Millisecond)
+		fake.setState(ppppclient.StateConnected) // recovers well within connectTimeout
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	err := svc.WorkerRun(ctx)
+	if err != nil {
+		t.Fatalf("WorkerRun err = %v, want nil (flicker should not trigger restart)", err)
+	}
+}
+
+func TestPPPPService_PostConnectDisconnectRestartsAfterGracePeriod(t *testing.T) {
+	// A genuine disconnect after a successful connect should still restart,
+	// but only after connectTimeout has elapsed, not on the very next tick.
+	orig := connectTimeout
+	connectTimeout = 100 * time.Millisecond
+	defer func() { connectTimeout = orig }()
+
+	fake := newFakePPPPConn()
+	fake.state = ppppclient.StateConnected
+	fake.runDelay = 2 * time.Second
+
+	svc := newTestPPPPService(fake)
+	if err := svc.WorkerStart(); err != nil {
+		t.Fatalf("WorkerStart: %v", err)
+	}
+	defer svc.WorkerStop()
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		fake.setState(ppppclient.StateConnecting) // drops and never recovers
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err := svc.WorkerRun(ctx)
+	elapsed := time.Since(start)
+
+	if !IsServiceRestartSignal(err) {
+		t.Fatalf("WorkerRun err = %v, want ServiceRestartSignal", err)
+	}
+	// Dropped at ~20ms; grace window is 100ms, so restart should land
+	// around 120ms — well short of the old instant-restart (<25ms) and
+	// well short of the 2s ctx timeout.
+	if elapsed < 90*time.Millisecond {
+		t.Fatalf("restarted too early (%v) — grace period not honored", elapsed)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("restart took %v, grace period should be ~100ms", elapsed)
+	}
+}
+
 func TestPPPPService_FactoryError(t *testing.T) {
 	// If the factory returns an error, WorkerStart must fail.
 	svc := &PPPPService{
