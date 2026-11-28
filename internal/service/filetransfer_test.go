@@ -246,6 +246,76 @@ func TestFileTransferService_SendFileBeforeStart(t *testing.T) {
 	}
 }
 
+func TestFileTransferService_CancelCurrent(t *testing.T) {
+	// CancelCurrent should interrupt an in-flight upload: SendFile returns a
+	// context-cancellation error instead of blocking until the uploader's
+	// own delay elapses.
+	uploader := &mockUploader{delay: 5 * time.Second}
+	svc := NewFileTransferService(uploader, nil)
+	defer svc.Shutdown()
+	svc.Start(context.Background())
+	waitForState(t, svc, StateRunning, 2*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.SendFile(ctx, "cancelme.gcode", "alice", "u1", []byte("G28\n"), 0, false)
+	}()
+
+	// Give SendFile a moment to register itself as the current upload.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.CancelCurrent() {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendFile did not return after CancelCurrent")
+	}
+}
+
+func TestFileTransferService_CancelCurrent_NoUploadInProgress(t *testing.T) {
+	uploader := &mockUploader{}
+	svc := NewFileTransferService(uploader, nil)
+	defer svc.Shutdown()
+	svc.Start(context.Background())
+	waitForState(t, svc, StateRunning, 2*time.Second)
+
+	if svc.CancelCurrent() {
+		t.Fatal("CancelCurrent() = true, want false when no upload is running")
+	}
+}
+
+func TestFileTransferService_CancelCurrent_ClearedAfterCompletion(t *testing.T) {
+	// Once an upload finishes normally, CancelCurrent must report false —
+	// the registration must not leak past the SendFile call that set it.
+	uploader := &mockUploader{}
+	svc := NewFileTransferService(uploader, nil)
+	defer svc.Shutdown()
+	svc.Start(context.Background())
+	waitForState(t, svc, StateRunning, 2*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if err := svc.SendFile(ctx, "done.gcode", "bob", "u2", []byte("G28\n"), 0, false); err != nil {
+		t.Fatalf("SendFile: %v", err)
+	}
+
+	if svc.CancelCurrent() {
+		t.Fatal("CancelCurrent() = true after completion, want false")
+	}
+}
+
 func TestFileTransferService_EventSequence(t *testing.T) {
 	// Verify the complete event lifecycle: start → progress → done.
 	uploader := &mockUploader{}

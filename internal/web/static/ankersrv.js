@@ -341,6 +341,7 @@ $(function () {
     const uploadBar = $("#upload-progressbar");
     const uploadLabel = $("#upload-progress");
     const uploadMeta = $("#upload-progress-meta");
+    const uploadCancelBtn = $("#upload-cancel-btn");
     let uploadName = "";
     let uploadSize = 0;
 
@@ -363,7 +364,20 @@ $(function () {
         uploadMeta.text(message || "Idle");
         uploadName = "";
         uploadSize = 0;
+        uploadCancelBtn.hide();
     }
+
+    uploadCancelBtn.on("click", function () {
+        uploadCancelBtn.prop("disabled", true);
+        fetch("/api/files/local/cancel", { method: "POST" })
+            .then(r => {
+                if (!r.ok && r.status !== 404) {
+                    throw new Error(`cancel failed: ${r.status}`);
+                }
+            })
+            .catch(err => console.error("Upload cancel failed:", err))
+            .finally(() => uploadCancelBtn.prop("disabled", false));
+    });
 
     /**
      * Auto web sockets
@@ -644,6 +658,7 @@ $(function () {
                 setUploadProgress(0);
                 const sizeText = uploadSize ? ` (${formatBytes(uploadSize)})` : "";
                 uploadMeta.text(uploadName ? `Starting upload: ${uploadName}${sizeText}` : "Starting upload");
+                uploadCancelBtn.show();
             } else if (data.status === "progress") {
                 const total = data.size || uploadSize;
                 const sent = data.sent || 0;
@@ -658,9 +673,11 @@ $(function () {
                 const total = data.size || uploadSize;
                 const sizeText = total ? ` (${formatBytes(total)})` : "";
                 uploadMeta.text(uploadName ? `Upload complete: ${uploadName}${sizeText}` : "Upload complete");
+                uploadCancelBtn.hide();
             } else if (data.status === "error") {
                 uploadBar.addClass("bg-danger");
                 setUploadProgress(0);
+                uploadCancelBtn.hide();
                 const errorText = data.error ? `: ${data.error}` : "";
                 uploadMeta.text(`Upload failed${errorText}`);
             }

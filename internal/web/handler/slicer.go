@@ -181,3 +181,27 @@ func (h *Handler) SlicerUpload(w http.ResponseWriter, r *http.Request) {
 		"upload_rate_source": rateSource,
 	})
 }
+
+// SlicerUploadCancel cancels the in-flight background PPPP transfer started
+// by SlicerUpload or HistoryReprint, if any.
+//
+// POST /api/files/local/cancel
+//
+// Response (200): {"status":"ok"}
+// Response (404): no upload currently in progress.
+func (h *Handler) SlicerUploadCancel(w http.ResponseWriter, r *http.Request) {
+	// filetransfer only runs while an upload holds a borrow on it (see
+	// SlicerUpload/HistoryReprint), so it not being up at all means there is
+	// nothing to cancel — same outward result as CancelCurrent finding no
+	// in-flight upload.
+	ft, ok := h.fileTransfer()
+	if !ok {
+		h.writeError(w, http.StatusNotFound, "no upload in progress")
+		return
+	}
+	if !ft.CancelCurrent() {
+		h.writeError(w, http.StatusNotFound, "no upload in progress")
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}

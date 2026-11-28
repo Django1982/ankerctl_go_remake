@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -64,6 +65,17 @@ type FileTransferService struct {
 	mqtt     FileTransferMqttQueue
 
 	reqCh chan uploadRequest
+
+	// mu guards the currently in-flight upload's cancel func so CancelCurrent
+	// can stop it from an unrelated HTTP request. currentToken identifies
+	// which SendFile call currentCancel belongs to, so a slow-to-clean-up
+	// call can't clobber a newer upload's registration (filename alone isn't
+	// a safe key — the same file could in principle be sent twice).
+	mu            sync.Mutex
+	currentCancel context.CancelFunc
+	currentName   string
+	currentToken  uint64
+	nextToken     uint64
 }
 
 // NewFileTransferService creates a FileTransferService.
@@ -114,8 +126,26 @@ func (s *FileTransferService) SendFile(
 	rateLimitMB int,
 	startPrint bool,
 ) error {
+	cctx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.nextToken++
+	token := s.nextToken
+	s.currentCancel = cancel
+	s.currentName = fileName
+	s.currentToken = token
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.currentToken == token {
+			s.currentCancel = nil
+			s.currentName = ""
+		}
+		s.mu.Unlock()
+		cancel()
+	}()
+
 	req := uploadRequest{
-		ctx:         ctx,
+		ctx:         cctx,
 		name:        fileName,
 		userName:    userName,
 		userID:      userID,
@@ -126,17 +156,29 @@ func (s *FileTransferService) SendFile(
 	}
 
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-cctx.Done():
+		return cctx.Err()
 	case s.reqCh <- req:
 	}
 
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-cctx.Done():
+		return cctx.Err()
 	case err := <-req.result:
 		return err
 	}
+}
+
+// CancelCurrent cancels the in-flight upload started by SendFile, if any.
+// Returns false when no upload is currently running.
+func (s *FileTransferService) CancelCurrent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.currentCancel == nil {
+		return false
+	}
+	s.currentCancel()
+	return true
 }
 
 func (s *FileTransferService) handleUpload(req uploadRequest) error {

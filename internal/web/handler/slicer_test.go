@@ -606,6 +606,79 @@ func TestSlicerUpload_ServiceLifecycle(t *testing.T) {
 	}
 }
 
+// TestSlicerUploadCancel_NoUploadInProgress verifies the cancel endpoint
+// returns 404 when nothing is currently uploading.
+func TestSlicerUploadCancel_NoUploadInProgress(t *testing.T) {
+	h := newSlicerTestHandler(t, &stubUploader{})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/files/local/cancel", nil)
+	w := httptest.NewRecorder()
+	h.SlicerUploadCancel(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestSlicerUploadCancel_CancelsInFlightUpload verifies that calling the
+// cancel endpoint while an upload is in flight interrupts the background
+// transfer and is recorded as a failure in history.
+func TestSlicerUploadCancel_CancelsInFlightUpload(t *testing.T) {
+	gate := make(chan struct{})
+	uploader := &stubUploader{done: make(chan struct{})}
+	blocking := &blockingUploader{inner: uploader, gate: gate}
+	h := newSlicerTestHandler(t, blocking)
+
+	req := makeMultipartRequest(t, "cancelme.gcode", []byte("G28\n"), nil)
+	w := httptest.NewRecorder()
+	h.SlicerUpload(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+
+	// The background transfer is blocked on gate (never closed in this test),
+	// simulating an upload that's stuck mid-handshake/mid-write.
+	cancelReq := httptest.NewRequest(http.MethodPost, "/api/files/local/cancel", nil)
+	cancelW := httptest.NewRecorder()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.SlicerUploadCancel(cancelW, cancelReq)
+		if cancelW.Code == http.StatusOK {
+			break
+		}
+		cancelW = httptest.NewRecorder()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cancelW.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200; body: %s", cancelW.Code, cancelW.Body.String())
+	}
+
+	// Wait for the background goroutine to observe the cancellation and
+	// record the failure — this also guarantees SendFile's own cleanup
+	// (clearing currentCancel) has completed, since that happens before
+	// SendFile returns to its caller in the background goroutine.
+	histDeadline := time.Now().Add(2 * time.Second)
+	var hist []db2PrintRecord
+	for time.Now().Before(histDeadline) {
+		hist = fetchHistory(t, h)
+		if len(hist) > 0 && hist[0].Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hist) == 0 || hist[0].Status != "failed" {
+		t.Fatalf("expected history row to be recorded as failed after cancel, got: %+v", hist)
+	}
+
+	// A second cancel call should now find nothing to cancel.
+	secondW := httptest.NewRecorder()
+	h.SlicerUploadCancel(secondW, httptest.NewRequest(http.MethodPost, "/api/files/local/cancel", nil))
+	if secondW.Code != http.StatusNotFound {
+		t.Fatalf("second cancel status = %d, want 404; body: %s", secondW.Code, secondW.Body.String())
+	}
+}
+
 type db2PrintRecord struct {
 	Status string
 }
