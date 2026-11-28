@@ -11,6 +11,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/django1982/ankerctl/internal/config"
@@ -43,6 +44,14 @@ type PPPPService struct {
 	clientMu     sync.Mutex
 	clientFactor ppppClientFactory
 	pollInterval time.Duration
+
+	// connEpoch increments every time WorkerStart installs a new ppppConn
+	// (e.g. after a restart triggered by ErrServiceRestartSignal). Long-running
+	// operations like Upload() capture the epoch when they fetch the client
+	// and recheck it before touching cached channels, so a mid-upload restart
+	// is detected instead of silently writing to an orphaned *protocol.Channel
+	// whose owning Client.Run goroutine has already exited.
+	connEpoch atomic.Uint64
 
 	// cfgMgr, database, and printerIndex are used to persist the discovered
 	// printer IP back to default.json and the DB cache on every successful
@@ -240,12 +249,27 @@ func (s *PPPPService) waitConnected(ctx context.Context) (ppppConn, error) {
 	}
 }
 
+// writeDeadline bounds every low-level channel write issued from Upload().
+// It is defense in depth against ANY cause of a stuck write (not just a
+// mid-upload connection restart): Channel.WriteContext's blocking ACK-wait
+// loop has no deadline of its own, so without this a write to a dead/stalled
+// channel can hang forever even though the per-retry waitReply() has its own
+// 15s timeout — that timeout never fires if WriteContext itself never returns.
+var writeDeadline = 5 * time.Second
+
 // Upload implements PPPPFileUploader interface.
 func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byte, progress func(sent, total int64)) error {
 	cli, err := s.waitConnected(ctx)
 	if err != nil {
 		return err
 	}
+	// startEpoch is checked before every chunk write below. If WorkerStart
+	// installs a new ppppConn mid-upload (e.g. after a connection-timeout
+	// restart), the cached cli/ch/ch0 below become orphaned: their owning
+	// Client.Run goroutine has already exited, so nothing drains their Poll()
+	// output or feeds ACKs back in, and writes against them would otherwise
+	// block forever. Detecting the epoch change lets Upload fail fast instead.
+	startEpoch := s.epoch()
 	ch, err := cli.Channel(1)
 	if err != nil {
 		return err
@@ -301,6 +325,34 @@ func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byt
 		}
 	}
 
+	// checkEpoch returns a clear, fatal error if the PPPP connection has been
+	// restarted since Upload() captured startEpoch, instead of letting the
+	// caller continue writing to the now-orphaned cached channel.
+	checkEpoch := func() error {
+		if s.epoch() != startEpoch {
+			return errors.New("pppp: connection restarted mid-upload")
+		}
+		return nil
+	}
+
+	// writeBounded wraps a low-level channel write in both an epoch check and
+	// a hard per-write deadline, so a stuck write (dead channel, lost ACKs,
+	// or any other cause) cannot block Upload() forever.
+	writeBounded := func(ch *protocol.Channel, data []byte) error {
+		if err := checkEpoch(); err != nil {
+			return err
+		}
+		wctx, cancel := context.WithTimeout(ctx, writeDeadline)
+		defer cancel()
+		if _, _, err := ch.WriteContext(wctx, data, true); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("pppp: channel write timed out after %s: %w", writeDeadline, err)
+			}
+			return err
+		}
+		return nil
+	}
+
 	writeXzyh := func(ch *protocol.Channel, cmd protocol.P2PCmdType, chanID byte, data []byte) error {
 		x := protocol.Xzyh{
 			Cmd:  cmd,
@@ -311,10 +363,7 @@ func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byt
 		if err != nil {
 			return err
 		}
-		if _, _, err := ch.WriteContext(ctx, xb, true); err != nil {
-			return err
-		}
-		return nil
+		return writeBounded(ch, xb)
 	}
 
 	ch0, err := cli.Channel(0)
@@ -403,7 +452,7 @@ func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byt
 	if err != nil {
 		return err
 	}
-	if _, _, err := ch.WriteContext(ctx, bp, true); err != nil {
+	if err := writeBounded(ch, bp); err != nil {
 		return fmt.Errorf("write aabb begin: %w", err)
 	}
 	if err := waitReply(); err != nil {
@@ -434,7 +483,7 @@ func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byt
 
 		var lastErr error
 		for attempt := 0; attempt <= maxDataRetries; attempt++ {
-			if _, _, err := ch.WriteContext(ctx, dp, true); err != nil {
+			if err := writeBounded(ch, dp); err != nil {
 				return fmt.Errorf("write aabb data at %d: %w", pos, err)
 			}
 			lastErr = waitReply()
@@ -467,7 +516,7 @@ func (s *PPPPService) Upload(ctx context.Context, info UploadInfo, payload []byt
 	if err != nil {
 		return err
 	}
-	if _, _, err := ch.WriteContext(ctx, ep, true); err != nil {
+	if err := writeBounded(ch, ep); err != nil {
 		return fmt.Errorf("write aabb end: %w", err)
 	}
 
@@ -492,7 +541,14 @@ func (s *PPPPService) WorkerStart() error {
 	s.clientMu.Lock()
 	s.client = cli
 	s.clientMu.Unlock()
+	s.connEpoch.Add(1)
 	return nil
+}
+
+// epoch returns the current connection generation. It bumps every time
+// WorkerStart installs a new ppppConn.
+func (s *PPPPService) epoch() uint64 {
+	return s.connEpoch.Load()
 }
 
 // connectTimeout is how long WorkerRun waits for the initial PPPP handshake

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -562,5 +563,150 @@ func TestPPPPService_WaitConnectedSuccess(t *testing.T) {
 	}
 	if cli == nil {
 		t.Fatal("expected non-nil client from waitConnected")
+	}
+}
+
+// startAutoAck simulates a healthy printer ACKing every DRW packet a channel
+// sends, by continuously draining Poll() and feeding the indices back
+// through RXAck. It runs until stop is closed.
+func startAutoAck(ch *protocol.Channel, stop <-chan struct{}) {
+	go func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				drws := ch.Poll(time.Now())
+				if len(drws) == 0 {
+					continue
+				}
+				indices := make([]uint16, len(drws))
+				for i, d := range drws {
+					indices[i] = uint16(d.Index)
+				}
+				ch.RXAck(indices)
+			}
+		}
+	}()
+}
+
+// waitForXzyhHandler polls until Upload() has registered its temporary reply
+// handler on channel 0 (i.e. it has started the send_file handshake write).
+func waitForXzyhHandler(t *testing.T, svc *PPPPService) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		svc.handlersMu.RLock()
+		n := len(svc.handlers[0])
+		svc.handlersMu.RUnlock()
+		if n > 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for Upload to register its xzyh handshake handler")
+}
+
+// TestPPPPService_UploadDetectsConnectionRestartMidUpload reproduces the
+// stale-channel race: WorkerStart installs a new ppppConn (bumping connEpoch)
+// while an Upload() is in flight against the previous, now-orphaned channels.
+// Upload must notice the epoch change and fail fast with a clear error
+// instead of writing to dead objects and hanging indefinitely.
+func TestPPPPService_UploadDetectsConnectionRestartMidUpload(t *testing.T) {
+	fake := newFakePPPPConn()
+	svc := newTestPPPPService(fake)
+	if err := svc.WorkerStart(); err != nil {
+		t.Fatalf("WorkerStart: %v", err)
+	}
+	defer svc.WorkerStop()
+
+	ch0, err := fake.Channel(0)
+	if err != nil {
+		t.Fatalf("Channel(0): %v", err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	startAutoAck(ch0, stop) // ack the handshake write itself at the DRW level
+
+	// Simulate: printer acks the send_file JSON handshake (code=0, so Upload
+	// doesn't fall back to the slow 2s legacy-handshake timeout), then a
+	// restart happens (epoch bump) before Upload gets to write BEGIN.
+	go func() {
+		waitForXzyhHandler(t, svc)
+		svc.dispatchXzyh(0, make([]byte, 4)) // JSON ack, code=0 -> useLegacy=false
+		svc.connEpoch.Add(1)                 // simulate WorkerStart installing a new client
+	}()
+
+	payload := []byte("G28\nG1 X10\n")
+	start := time.Now()
+	err = svc.Upload(context.Background(), UploadInfo{
+		Name: "test.gcode",
+		Size: int64(len(payload)),
+	}, payload, nil)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected Upload to fail after connection restart, got nil")
+	}
+	if !strings.Contains(err.Error(), "connection restarted mid-upload") {
+		t.Fatalf("Upload err = %v, want error mentioning connection restarted mid-upload", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Upload took %v to fail, want a fast failure (not blocked on waitReply/legacy timeouts)", elapsed)
+	}
+}
+
+// TestPPPPService_UploadWriteDeadlineBoundsStuckWrite proves that a
+// low-level channel write that would otherwise block forever (nothing ever
+// ACKs the data, simulating a channel whose owning Client.Run goroutine has
+// died) is bounded by the per-write deadline and returns a clear timeout
+// error instead of hanging.
+func TestPPPPService_UploadWriteDeadlineBoundsStuckWrite(t *testing.T) {
+	origDeadline := writeDeadline
+	writeDeadline = 50 * time.Millisecond
+	defer func() { writeDeadline = origDeadline }()
+
+	fake := newFakePPPPConn()
+	svc := newTestPPPPService(fake)
+	if err := svc.WorkerStart(); err != nil {
+		t.Fatalf("WorkerStart: %v", err)
+	}
+	defer svc.WorkerStop()
+
+	ch0, err := fake.Channel(0)
+	if err != nil {
+		t.Fatalf("Channel(0): %v", err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	startAutoAck(ch0, stop) // ack the handshake write itself at the DRW level
+
+	// Ack the handshake so Upload proceeds to the BEGIN write, but never ack
+	// anything on channel 1: nothing drains/ACKs that channel from here on,
+	// so the BEGIN write's blocking wait-for-ACK loop would never complete on
+	// its own — it must be bounded by writeDeadline instead.
+	go func() {
+		waitForXzyhHandler(t, svc)
+		svc.dispatchXzyh(0, make([]byte, 4))
+	}()
+
+	payload := []byte("G28\nG1 X10\n")
+	start := time.Now()
+	err = svc.Upload(context.Background(), UploadInfo{
+		Name: "test.gcode",
+		Size: int64(len(payload)),
+	}, payload, nil)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected Upload to fail with a bounded write timeout, got nil")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("Upload err = %v, want error mentioning a bounded write timeout", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Upload took %v to fail, want a fast bounded failure", elapsed)
 	}
 }
