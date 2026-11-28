@@ -2130,16 +2130,23 @@ $(function () {
                 const tbody = $("#history-tbody");
                 if (!append) tbody.empty();
                 if (data.entries.length === 0 && !append) {
-                    tbody.html('<tr><td colspan="4" class="text-center text-muted py-4">No history yet</td></tr>');
+                    tbody.html('<tr><td colspan="5" class="text-center text-muted py-4">No history yet</td></tr>');
                 }
                 data.entries.forEach(e => {
                     const started = e.started_at ? new Date(e.started_at + "Z").toLocaleString() : "-";
                     const safeFilename = escapeHtml(e.filename);
+                    const reprintBtn = e.archive_relpath
+                        ? `<button type="button" class="btn btn-sm btn-outline-primary history-reprint-btn"
+                               data-id="${e.id}" title="Reprint">
+                               <i class="bi-printer"></i>
+                           </button>`
+                        : "";
                     const row = `<tr>
                         <td class="text-truncate" style="max-width:200px;" title="${safeFilename}">${safeFilename}</td>
                         <td>${statusBadge(e.status)}</td>
                         <td class="small">${started}</td>
                         <td>${formatDuration(e.duration_sec)}</td>
+                        <td class="text-end">${reprintBtn}</td>
                     </tr>`;
                     tbody.append(row);
                 });
@@ -2176,6 +2183,42 @@ $(function () {
                 historyOffset = 0;
                 loadHistory(false);
             });
+    });
+
+    /**
+     * Reprint dialog — select a previously uploaded GCode file from history
+     * and send it to the printer again.
+     */
+    const reprintModalEl = document.getElementById("reprintModal");
+    const bsReprintModal = reprintModalEl ? new bootstrap.Modal(reprintModalEl) : null;
+
+    // Event delegation: history-tbody is rebuilt on every loadHistory() call,
+    // so handlers bound directly to .history-reprint-btn would be lost.
+    $("#history-tbody").on("click", ".history-reprint-btn", function () {
+        const id = $(this).attr("data-id");
+        const filename = $(this).closest("tr").find("td").first().text().trim();
+        $("#reprint-id").val(id);
+        $("#reprint-filename").text(filename);
+        if (bsReprintModal) bsReprintModal.show();
+    });
+
+    $("#reprint-confirm-btn").on("click", function () {
+        const id = $("#reprint-id").val();
+        if (!id) return;
+        const btn = $(this);
+        btn.prop("disabled", true);
+        fetch(`/api/history/${id}/reprint`, { method: "POST" })
+            .then(r => r.json().then(body => ({ ok: r.ok, body })))
+            .then(({ ok, body }) => {
+                if (!ok) {
+                    throw new Error(body.error || "reprint failed");
+                }
+                if (bsReprintModal) bsReprintModal.hide();
+            })
+            .catch(err => {
+                alert(`Reprint failed: ${err.message}`);
+            })
+            .finally(() => btn.prop("disabled", false));
     });
 
     /**
