@@ -62,18 +62,36 @@ func (h *Handler) SlicerUpload(w http.ResponseWriter, r *http.Request) {
 	// Borrow ppppservice so it starts and connects before the upload begins.
 	// Python parity: filetransfer.py calls pppp_open() which waits for
 	// StateConnected before sending any data.
+	//
+	// NOTE: these borrows are NOT deferred-returned here. The actual PPPP
+	// push to the printer (ft.SendFile) happens in a background goroutine
+	// AFTER this handler returns the HTTP response (see below), so the
+	// goroutine owns this borrow/return pair and returns it only once the
+	// background transfer has actually finished. Returning it on handler
+	// exit (the old behaviour) would decrement the refcount — and possibly
+	// stop the services — while the background transfer is still running.
 	if _, err := h.svc.Borrow("ppppservice"); err != nil {
 		h.writeError(w, http.StatusServiceUnavailable, "pppp service unavailable")
 		return
 	}
-	defer h.svc.Return("ppppservice")
+	pppBorrowed := true
+	defer func() {
+		if pppBorrowed {
+			h.svc.Return("ppppservice")
+		}
+	}()
 
 	// Borrow filetransfer so its WorkerRun loop is active to process the request.
 	if _, err := h.svc.Borrow("filetransfer"); err != nil {
 		h.writeError(w, http.StatusServiceUnavailable, "file transfer service unavailable")
 		return
 	}
-	defer h.svc.Return("filetransfer")
+	ftBorrowed := true
+	defer func() {
+		if ftBorrowed {
+			h.svc.Return("filetransfer")
+		}
+	}()
 
 	ft, ok := h.fileTransfer()
 	if !ok {
@@ -99,11 +117,6 @@ func (h *Handler) SlicerUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := ft.SendFile(r.Context(), hdr.Filename, userName, userID, data, rateLimit, startPrint); err != nil {
-		h.writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
-
 	// If archiving succeeded and we have a DB, back-fill the latest history
 	// row for this file so that reprint works.
 	if archiveRelpath != "" && h.db != nil {
@@ -117,7 +130,46 @@ func (h *Handler) SlicerUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Python parity: return effective rate and source after successful upload.
+	// Push the file to the printer over PPPP in the background. Real gcode
+	// files routinely take well over 100s to transfer at PPPP's effective
+	// throughput, and this app is normally reached through a Cloudflare
+	// proxy that kills idle/slow proxied connections at 100s (HTTP 524).
+	// Returning the HTTP response immediately — before the PPPP transfer
+	// completes — avoids that timeout; progress/failure continue to reach
+	// the frontend via the filetransfer service's existing Notify/Tap
+	// pubsub, which /ws/upload already streams. This also matches real
+	// OctoPrint's /api/files/local behaviour, which returns immediately and
+	// transfers in the background.
+	//
+	// The goroutine below owns the ppppservice/filetransfer borrows made
+	// above: it returns them only once SendFile has actually finished, not
+	// when this handler function returns.
+	pppBorrowed = false
+	ftBorrowed = false
+	go func() {
+		defer h.svc.Return("ppppservice")
+		defer h.svc.Return("filetransfer")
+
+		// Use the filetransfer service's own lifecycle context rather than
+		// the request's context: r.Context() is canceled as soon as this
+		// handler returns, which would abort the transfer immediately. The
+		// service's LoopContext is canceled only on service Stop/Shutdown,
+		// so the transfer is still interruptible on server shutdown without
+		// leaking this goroutine.
+		ctx := ft.LoopContext()
+		if err := ft.SendFile(ctx, hdr.Filename, userName, userID, data, rateLimit, startPrint); err != nil {
+			h.log.Error("slicer upload: background PPPP transfer failed", "file", hdr.Filename, "err", err)
+			if h.db != nil {
+				if recErr := h.db.RecordFail(hdr.Filename, err.Error(), ""); recErr != nil {
+					h.log.Warn("slicer upload: failed to record transfer failure", "err", recErr)
+				}
+			}
+		}
+	}()
+
+	// Python parity: return effective rate and source. These are resolved
+	// from config/request parameters only, so they're known immediately —
+	// they don't depend on the (now-background) transfer completing.
 	cfgRate := 0
 	if cfg != nil {
 		cfgRate = cfg.UploadRateMbps

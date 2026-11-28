@@ -8,7 +8,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/django1982/ankerctl/internal/config"
 	"github.com/django1982/ankerctl/internal/db"
@@ -42,19 +44,34 @@ func (s *stubService) Tap(_ func(any)) func()            { return func() {} }
 // we cannot use a simple stub — the handler does a type assertion against the
 // concrete type. Instead, we register a real FileTransferService with a mock uploader.
 type stubUploader struct {
+	mu        sync.Mutex
 	uploadErr error
 	called    bool
+	done      chan struct{} // closed once Upload has returned, for tests to synchronize on
 }
 
 func (u *stubUploader) Upload(_ context.Context, _ service.UploadInfo, _ []byte, _ func(int64, int64)) error {
+	u.mu.Lock()
 	u.called = true
-	return u.uploadErr
+	err := u.uploadErr
+	done := u.done
+	u.mu.Unlock()
+	if done != nil {
+		defer close(done)
+	}
+	return err
+}
+
+func (u *stubUploader) wasCalled() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.called
 }
 
 // newSlicerTestHandler creates a Handler with a ServiceManager that has
 // ppppservice and filetransfer registered so Borrow/Return works.
 // The FileTransferService uses a stub uploader so SendFile can complete.
-func newSlicerTestHandler(t *testing.T, uploader *stubUploader) *Handler {
+func newSlicerTestHandler(t *testing.T, uploader service.PPPPFileUploader) *Handler {
 	t.Helper()
 	cfgDir := t.TempDir()
 	cfgMgr, err := config.NewManager(cfgDir)
@@ -83,7 +100,11 @@ func newSlicerTestHandler(t *testing.T, uploader *stubUploader) *Handler {
 	svcMgr.Register(ft)
 
 	mockRender := func(w http.ResponseWriter, name string, data any) error { return nil }
-	return New(cfgMgr, database, svcMgr, nil, false, mockRender)
+	h := New(cfgMgr, database, svcMgr, nil, false, mockRender)
+	// Archiving creates the history row that a later RecordFail (on a
+	// background transfer failure) updates to "failed".
+	h.WithGCodeArchiver(service.NewGCodeArchiver(cfgDir))
+	return h
 }
 
 // makeMultipartRequest creates a multipart/form-data POST request with the
@@ -236,17 +257,6 @@ func TestSlicerUpload(t *testing.T) {
 			wantStatus: http.StatusServiceUnavailable,
 			wantKey:    "error",
 			wantVal:    "file transfer service unavailable",
-		},
-		{
-			name: "upload_error_propagates_503",
-			makeReq: func(t *testing.T) *http.Request {
-				return makeMultipartRequest(t, "test.gcode", []byte("G28\n"), nil)
-			},
-			setupSvc: func(t *testing.T) *Handler {
-				return newSlicerTestHandler(t, &stubUploader{uploadErr: fmt.Errorf("connection reset")})
-			},
-			wantStatus: http.StatusServiceUnavailable,
-			wantKey:    "error",
 		},
 		{
 			name: "startPrint_true_passed_through",
@@ -451,6 +461,169 @@ func TestSlicerUpload_NoConfigManager(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
 	}
+}
+
+// TestSlicerUpload_AsyncSuccess verifies that SlicerUpload returns its HTTP
+// response before the background PPPP transfer (ft.SendFile) completes, and
+// that the transfer still runs to completion afterwards.
+func TestSlicerUpload_AsyncSuccess(t *testing.T) {
+	gate := make(chan struct{})
+	uploader := &stubUploader{done: make(chan struct{})}
+	// Wrap Upload to block until the test releases it, proving the HTTP
+	// response does not wait on the transfer.
+	blocking := &blockingUploader{inner: uploader, gate: gate}
+
+	h := newSlicerTestHandler(t, blocking)
+	req := makeMultipartRequest(t, "test.gcode", []byte("G28\n"), nil)
+	w := httptest.NewRecorder()
+
+	respDone := make(chan struct{})
+	go func() {
+		h.SlicerUpload(w, req)
+		close(respDone)
+	}()
+
+	select {
+	case <-respDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return before background transfer finished — SendFile is still synchronous")
+	}
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	if uploader.wasCalled() {
+		t.Fatal("uploader.Upload was already called synchronously before the handler returned")
+	}
+
+	// Release the blocked upload and wait for the background transfer to finish.
+	close(gate)
+	select {
+	case <-uploader.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background transfer never completed")
+	}
+	if !uploader.wasCalled() {
+		t.Fatal("background transfer never called Upload")
+	}
+}
+
+// blockingUploader wraps stubUploader but blocks inside Upload until gate is
+// closed, letting the test observe that the HTTP response is sent first.
+type blockingUploader struct {
+	inner *stubUploader
+	gate  chan struct{}
+}
+
+func (b *blockingUploader) Upload(ctx context.Context, info service.UploadInfo, data []byte, progress func(int64, int64)) error {
+	<-b.gate
+	return b.inner.Upload(ctx, info, data, progress)
+}
+
+// TestSlicerUpload_AsyncFailure verifies that a background transfer failure
+// is logged and recorded in history (via db.RecordFail) rather than being
+// surfaced as an HTTP error — the HTTP response has already been sent by the
+// time the failure is known.
+func TestSlicerUpload_AsyncFailure(t *testing.T) {
+	uploader := &stubUploader{uploadErr: fmt.Errorf("connection reset"), done: make(chan struct{})}
+	h := newSlicerTestHandler(t, uploader)
+
+	req := makeMultipartRequest(t, "fail.gcode", []byte("G28\n"), nil)
+	w := httptest.NewRecorder()
+	h.SlicerUpload(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (fast path must not wait for transfer); body: %s", w.Code, w.Body.String())
+	}
+
+	select {
+	case <-uploader.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background transfer never completed")
+	}
+
+	// Give the goroutine's post-Upload bookkeeping (RecordFail) a moment to run.
+	deadline := time.Now().Add(2 * time.Second)
+	var hist []db2PrintRecord
+	for time.Now().Before(deadline) {
+		hist = fetchHistory(t, h)
+		if len(hist) > 0 && hist[0].Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hist) == 0 || hist[0].Status != "failed" {
+		t.Fatalf("expected history row to be recorded as failed, got: %+v", hist)
+	}
+}
+
+// TestSlicerUpload_ServiceLifecycle verifies that the ppppservice/filetransfer
+// borrow/return pair is NOT released until the background transfer finishes
+// (i.e. the handler itself no longer owns the deferred Return calls).
+func TestSlicerUpload_ServiceLifecycle(t *testing.T) {
+	gate := make(chan struct{})
+	uploader := &stubUploader{done: make(chan struct{})}
+	blocking := &blockingUploader{inner: uploader, gate: gate}
+	h := newSlicerTestHandler(t, blocking)
+
+	req := makeMultipartRequest(t, "test.gcode", []byte("G28\n"), nil)
+	w := httptest.NewRecorder()
+	h.SlicerUpload(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+
+	// The handler has returned, but the background transfer is still
+	// blocked on gate — the borrows must still be held.
+	if got := h.svc.Refs("ppppservice"); got != 1 {
+		t.Fatalf("ppppservice refs = %d, want 1 (still borrowed by background transfer)", got)
+	}
+	if got := h.svc.Refs("filetransfer"); got != 1 {
+		t.Fatalf("filetransfer refs = %d, want 1 (still borrowed by background transfer)", got)
+	}
+
+	close(gate)
+	select {
+	case <-uploader.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background transfer never completed")
+	}
+
+	// Give the deferred Returns inside the goroutine a moment to run.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.svc.Refs("ppppservice") == 0 && h.svc.Refs("filetransfer") == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := h.svc.Refs("ppppservice"); got != 0 {
+		t.Fatalf("ppppservice refs = %d, want 0 after background transfer finished (leaked borrow)", got)
+	}
+	if got := h.svc.Refs("filetransfer"); got != 0 {
+		t.Fatalf("filetransfer refs = %d, want 0 after background transfer finished (leaked borrow)", got)
+	}
+}
+
+type db2PrintRecord struct {
+	Status string
+}
+
+func fetchHistory(t *testing.T, h *Handler) []db2PrintRecord {
+	t.Helper()
+	if h.db == nil {
+		return nil
+	}
+	rows, err := h.db.GetHistory(5, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	out := make([]db2PrintRecord, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, db2PrintRecord{Status: r.Status})
+	}
+	return out
 }
 
 // TestSlicerUpload_ReadError verifies 400 when the uploaded file body cannot
