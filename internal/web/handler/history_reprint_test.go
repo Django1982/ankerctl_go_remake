@@ -8,7 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/django1982/ankerctl/internal/config"
+	"github.com/django1982/ankerctl/internal/db"
+	"github.com/django1982/ankerctl/internal/model"
+	"github.com/django1982/ankerctl/internal/service"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -50,6 +55,46 @@ func (m *mockArchiver) Exists(relpath string) bool {
 
 func (m *mockArchiver) ReadThumbnail(_ string) ([]byte, error) {
 	return nil, nil
+}
+
+// newReprintTestHandler creates a Handler wired with a real (unstarted)
+// MqttQueue, a stub ppppservice, and a FileTransferService backed by the
+// given uploader — mirrors newSlicerTestHandler in slicer_test.go, since
+// HistoryReprint now runs its PPPP transfer asynchronously the same way
+// SlicerUpload does.
+func newReprintTestHandler(t *testing.T, uploader service.PPPPFileUploader) (*Handler, *mockArchiver) {
+	t.Helper()
+	cfgDir := t.TempDir()
+	cfgMgr, err := config.NewManager(cfgDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	cfg := &model.Config{
+		Account:  &model.Account{UserID: "test-user"},
+		Printers: []model.Printer{{SN: "SN1", Name: "Test", Model: "V8111"}},
+	}
+	if err := cfgMgr.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	svcMgr := service.NewServiceManager()
+	svcMgr.Register(&stubService{name: "ppppservice"})
+	svcMgr.Register(service.NewMqttQueue(cfgMgr, 0, database, nil, nil))
+
+	ft := service.NewFileTransferService(uploader, nil)
+	svcMgr.Register(ft)
+
+	mockRender := func(w http.ResponseWriter, name string, data any) error { return nil }
+	h := New(cfgMgr, database, svcMgr, nil, false, mockRender)
+	archiver := newMockArchiver()
+	h.WithGCodeArchiver(archiver)
+	return h, archiver
 }
 
 // buildReprintRequest creates a chi-routed POST request for /api/history/{id}/reprint.
@@ -143,5 +188,93 @@ func TestHistoryReprint_ArchiveReadError(t *testing.T) {
 	h.HistoryReprint(w, buildReprintRequest(fmt.Sprint(rowID)))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status=%d want=500 body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestHistoryReprint_AsyncSuccess verifies that HistoryReprint returns its
+// HTTP response before the background PPPP transfer completes — the same
+// Cloudflare-524 concern as SlicerUpload applies to reprint, since it's the
+// same multi-minute PPPP transfer underneath.
+func TestHistoryReprint_AsyncSuccess(t *testing.T) {
+	gate := make(chan struct{})
+	uploader := &stubUploader{done: make(chan struct{})}
+	blocking := &blockingUploader{inner: uploader, gate: gate}
+
+	h, archiver := newReprintTestHandler(t, blocking)
+	archiver.data["reprint.gcode"] = []byte("G28\n")
+
+	rowID, err := h.db.RecordStart("reprint.gcode", "task-reprint", "reprint.gcode", 4)
+	if err != nil || rowID == 0 {
+		t.Fatalf("RecordStart: err=%v id=%d", err, rowID)
+	}
+
+	w := httptest.NewRecorder()
+	respDone := make(chan struct{})
+	go func() {
+		h.HistoryReprint(w, buildReprintRequest(fmt.Sprint(rowID)))
+		close(respDone)
+	}()
+
+	select {
+	case <-respDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return before background transfer finished — SendFile is still synchronous")
+	}
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	if uploader.wasCalled() {
+		t.Fatal("uploader.Upload was already called synchronously before the handler returned")
+	}
+
+	close(gate)
+	select {
+	case <-uploader.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background transfer never completed")
+	}
+	if !uploader.wasCalled() {
+		t.Fatal("background transfer never called Upload")
+	}
+}
+
+// TestHistoryReprint_AsyncFailure verifies a background transfer failure is
+// logged and recorded via db.RecordFail rather than surfaced as an HTTP
+// error, since the HTTP response has already been sent by the time the
+// failure is known.
+func TestHistoryReprint_AsyncFailure(t *testing.T) {
+	uploader := &stubUploader{uploadErr: errors.New("connection reset"), done: make(chan struct{})}
+	h, archiver := newReprintTestHandler(t, uploader)
+	archiver.data["reprint-fail.gcode"] = []byte("G28\n")
+
+	rowID, err := h.db.RecordStart("reprint-fail.gcode", "task-reprint-fail", "reprint-fail.gcode", 4)
+	if err != nil || rowID == 0 {
+		t.Fatalf("RecordStart: err=%v id=%d", err, rowID)
+	}
+
+	w := httptest.NewRecorder()
+	h.HistoryReprint(w, buildReprintRequest(fmt.Sprint(rowID)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (fast path must not wait for transfer); body: %s", w.Code, w.Body.String())
+	}
+
+	select {
+	case <-uploader.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background transfer never completed")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var hist []db2PrintRecord
+	for time.Now().Before(deadline) {
+		hist = fetchHistory(t, h)
+		if len(hist) > 0 && hist[0].Status == "failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hist) == 0 || hist[0].Status != "failed" {
+		t.Fatalf("expected history row to be recorded as failed, got: %+v", hist)
 	}
 }

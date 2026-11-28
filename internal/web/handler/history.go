@@ -121,7 +121,13 @@ func (h *Handler) HistoryList(w http.ResponseWriter, r *http.Request) {
 // Response (200): {"status":"ok","name":"<filename>","upload_rate_mbps":N,"upload_rate_source":"<src>"}
 // Error (404): entry not found, or archive file missing on disk.
 // Error (409): printer is already printing.
-// Error (503): PPPP / file-transfer service unavailable.
+// Error (503): PPPP / file-transfer service unavailable (pre-flight only).
+//
+// The 200 response is returned as soon as pre-flight checks pass, before the
+// PPPP transfer completes — see SlicerUpload in slicer.go for why. A transfer
+// failure after that point is logged and recorded via db.RecordFail rather
+// than surfaced as an HTTP error, and progress/failure still reach the
+// frontend via /ws/upload.
 //
 // (Python: app_api_history_reprint)
 func (h *Handler) HistoryReprint(w http.ResponseWriter, r *http.Request) {
@@ -189,18 +195,34 @@ func (h *Handler) HistoryReprint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Borrow services (same pattern as SlicerUpload).
+	// Borrow services (same pattern as SlicerUpload). These are NOT
+	// deferred-returned here — the actual PPPP push happens in a background
+	// goroutine after this handler returns (see below), which owns the
+	// borrow/return pair and returns it only once the transfer finishes.
+	// See SlicerUpload in slicer.go for why: real gcode files routinely take
+	// well over 100s to transfer, and this app is normally reached through a
+	// Cloudflare proxy that kills idle/slow proxied connections at 100s.
 	if _, err := h.svc.Borrow("ppppservice"); err != nil {
 		h.writeError(w, http.StatusServiceUnavailable, "pppp service unavailable")
 		return
 	}
-	defer h.svc.Return("ppppservice")
+	pppBorrowed := true
+	defer func() {
+		if pppBorrowed {
+			h.svc.Return("ppppservice")
+		}
+	}()
 
 	if _, err := h.svc.Borrow("filetransfer"); err != nil {
 		h.writeError(w, http.StatusServiceUnavailable, "file transfer service unavailable")
 		return
 	}
-	defer h.svc.Return("filetransfer")
+	ftBorrowed := true
+	defer func() {
+		if ftBorrowed {
+			h.svc.Return("filetransfer")
+		}
+	}()
 
 	ft, ok := h.fileTransfer()
 	if !ok {
@@ -213,12 +235,25 @@ func (h *Handler) HistoryReprint(w http.ResponseWriter, r *http.Request) {
 		userName = "ankerctl"
 	}
 
-	// start_print=true — reprint always triggers a print start.
-	if err := ft.SendFile(r.Context(), entry.Filename, userName, userID, archiveBytes, rateLimit, true); err != nil {
-		h.log.Error("reprint: SendFile failed", "filename", entry.Filename, "err", err)
-		h.writeError(w, http.StatusServiceUnavailable, err.Error())
-		return
-	}
+	pppBorrowed = false
+	ftBorrowed = false
+	go func() {
+		defer h.svc.Return("ppppservice")
+		defer h.svc.Return("filetransfer")
+
+		// Use the filetransfer service's own lifecycle context rather than
+		// the request's context — see SlicerUpload for why.
+		ctx := ft.LoopContext()
+		// start_print=true — reprint always triggers a print start.
+		if err := ft.SendFile(ctx, entry.Filename, userName, userID, archiveBytes, rateLimit, true); err != nil {
+			h.log.Error("reprint: background PPPP transfer failed", "filename", entry.Filename, "err", err)
+			if h.db != nil {
+				if recErr := h.db.RecordFail(entry.Filename, err.Error(), ""); recErr != nil {
+					h.log.Warn("reprint: failed to record transfer failure", "err", recErr)
+				}
+			}
+		}
+	}()
 
 	cfgRate := 0
 	if cfg != nil {

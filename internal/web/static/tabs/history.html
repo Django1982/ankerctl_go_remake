@@ -18,11 +18,12 @@
                                         <th>Status</th>
                                         <th>Started</th>
                                         <th>Duration</th>
+                                        <th class="text-end">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody id="history-tbody">
                                     <tr>
-                                        <td colspan="4" class="text-center text-muted py-4">
+                                        <td colspan="5" class="text-center text-muted py-4">
                                             Loading...
                                         </td>
                                     </tr>
@@ -38,6 +39,29 @@
                     </div>
                 </div>
 
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="reprintModal" tabindex="-1" aria-labelledby="reprintModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="reprintModalLabel">Reprint</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="reprint-id">
+                <p class="mb-0">
+                    Send <strong id="reprint-filename"></strong> to the printer again and start printing it?
+                </p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" id="reprint-confirm-btn">
+                    <i class="bi-printer px-1"></i> Reprint
+                </button>
             </div>
         </div>
     </div>
