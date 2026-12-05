@@ -332,6 +332,264 @@ func TestMqttQueuePrintScheduleCompletesDeferredHistoryStart(t *testing.T) {
 	}
 }
 
+// TestMqttQueue_IdleAfterPrintingRecordsFinish verifies that when the
+// printer reports ct=1000 idle after an active print, the in-flight
+// history row is closed out via RecordFinish (status 'finished') rather
+// than being left stuck in 'started' forever. This covers the second bug
+// in this fix: RecordFinish/RecordFail were previously never invoked from
+// production code.
+func TestMqttQueue_IdleAfterPrintingRecordsFinish(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	// printing -> filename arrives -> progress update -> idle.
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    42,
+		"fileName":    "benchy.gcode",
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1 (no duplicate/stuck rows)", len(rows))
+	}
+	if rows[0].Status != "finished" {
+		t.Fatalf("history status = %q, want finished", rows[0].Status)
+	}
+	if rows[0].Progress != 42 {
+		t.Fatalf("history progress = %d, want 42", rows[0].Progress)
+	}
+	if rows[0].FinishedAt == nil {
+		t.Fatalf("expected finished_at to be set")
+	}
+}
+
+// TestMqttQueue_AbortedAfterPrintingRecordsFail verifies ct=1000 state 8
+// (aborted) closes the active row via RecordFail with reason "aborted".
+func TestMqttQueue_AbortedAfterPrintingRecordsFail(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    10,
+		"fileName":    "benchy.gcode",
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateAborted,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1", len(rows))
+	}
+	if rows[0].Status != "failed" {
+		t.Fatalf("history status = %q, want failed", rows[0].Status)
+	}
+	if rows[0].FailureReason == nil || *rows[0].FailureReason != "aborted" {
+		t.Fatalf("history failure_reason = %v, want aborted", rows[0].FailureReason)
+	}
+}
+
+// TestMqttQueue_StopRequestedThenIdleRecordsFailAsStopped verifies that a
+// user-initiated stop (q.stopRequested), followed by the printer settling
+// into ct=1000 idle (rather than the aborted state), is still recorded as
+// a failure (reason "stopped") rather than a success.
+func TestMqttQueue_StopRequestedThenIdleRecordsFailAsStopped(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    55,
+		"fileName":    "benchy.gcode",
+	})
+
+	q.mu.Lock()
+	q.stopRequested = true
+	q.mu.Unlock()
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1", len(rows))
+	}
+	if rows[0].Status != "failed" {
+		t.Fatalf("history status = %q, want failed", rows[0].Status)
+	}
+	if rows[0].FailureReason == nil || *rows[0].FailureReason != "stopped" {
+		t.Fatalf("history failure_reason = %v, want stopped", rows[0].FailureReason)
+	}
+}
+
+// TestMqttQueue_IdleWithoutActivePrint_NoHistoryMutation verifies that an
+// idle/aborted message that does not follow an active print (e.g. two
+// consecutive idle notifications) does not create spurious history rows
+// or panic — RecordFinish/RecordFail must not be invoked when nothing was
+// active.
+func TestMqttQueue_IdleWithoutActivePrint_NoHistoryMutation(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	count, err := historyDB.HistoryCount()
+	if err != nil {
+		t.Fatalf("HistoryCount: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("history count = %d, want 0", count)
+	}
+}
+
+// TestMqttQueue_SingleHistoryRowAcrossUploadAndMQTTHandlers reproduces the
+// originally reported bug end-to-end at the service layer: an upload-time
+// RecordStart with no taskID (simulated directly here, mirroring
+// web/handler/slicer.go), followed by the MQTT-driven ct=1000 ->
+// ct=1044/ct=1001 handlers for the same filename once the printer
+// actually starts, must resolve to a single history row — not a second,
+// orphaning insert — and that row must be closed out (not left stuck)
+// once the printer goes idle.
+func TestMqttQueue_SingleHistoryRowAcrossUploadAndMQTTHandlers(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	// Simulates web/handler/slicer.go's upload-time RecordStart call,
+	// which has no taskID because the device has not reported anything
+	// yet.
+	if _, err := historyDB.RecordStart("benchy.gcode", "", "", 0); err != nil {
+		t.Fatalf("upload-time RecordStart: %v", err)
+	}
+
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	// Printer starts the real print and reports the filename once it is
+	// known, via both the ct=1044 (file preview/download) and ct=1001
+	// (print schedule) paths.
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdModelDLProcess),
+		"filePath":    "/tmp/benchy.gcode",
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    5,
+		"fileName":    "benchy.gcode",
+	})
+
+	count, err := historyDB.HistoryCount()
+	if err != nil {
+		t.Fatalf("HistoryCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("history count = %d, want 1 (upload row must be resumed, not duplicated)", count)
+	}
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1", len(rows))
+	}
+	if rows[0].Status != "finished" {
+		t.Fatalf("history status = %q, want finished (not stuck in 'started')", rows[0].Status)
+	}
+}
+
 func TestMqttQueueFilamentRunoutHandlers(t *testing.T) {
 	q := &MqttQueue{
 		BaseWorker:         NewBaseWorker("mqttqueue"),
