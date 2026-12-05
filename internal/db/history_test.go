@@ -65,6 +65,74 @@ func TestRecordStart_Resume(t *testing.T) {
 	}
 }
 
+// TestRecordStart_ResumeByFilenameWhenTaskIDUnknown verifies the fallback
+// resume path: an initial RecordStart with no taskID (e.g. the slicer
+// upload path, which does not yet know the device-reported job id) is
+// resumed — not orphaned — by a later RecordStart for the same filename
+// that does supply a taskID (e.g. once the MQTT-driven print actually
+// starts). This is the scenario that produced duplicate/stuck history
+// rows before the fix: upload-time RecordStart("cube.gcode", "", ...)
+// followed by MQTT-time RecordStart("cube.gcode", "task-xyz", ...) must
+// resolve to a single row whose task_id becomes "task-xyz".
+func TestRecordStart_ResumeByFilenameWhenTaskIDUnknown(t *testing.T) {
+	d := openTestDB(t)
+
+	id1, err := d.RecordStart("cube.gcode", "", "", 0)
+	if err != nil {
+		t.Fatalf("upload-time RecordStart: %v", err)
+	}
+	if id1 == 0 {
+		t.Fatalf("expected non-zero row ID")
+	}
+
+	id2, err := d.RecordStart("cube.gcode", "task-xyz", "", 0)
+	if err != nil {
+		t.Fatalf("mqtt-time RecordStart: %v", err)
+	}
+	if id1 != id2 {
+		t.Fatalf("expected resume (same row), got id1=%d id2=%d", id1, id2)
+	}
+
+	count, err := d.HistoryCount()
+	if err != nil {
+		t.Fatalf("HistoryCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 history row (no duplicate), got %d", count)
+	}
+
+	entry, err := d.GetEntry(id1)
+	if err != nil {
+		t.Fatalf("GetEntry: %v", err)
+	}
+	if entry == nil {
+		t.Fatalf("GetEntry returned nil")
+	}
+	if entry.Status != "started" {
+		t.Errorf("expected status 'started' (not interrupted), got %q", entry.Status)
+	}
+	if entry.TaskID == nil || *entry.TaskID != "task-xyz" {
+		t.Errorf("expected task_id to be adopted as %q, got %v", "task-xyz", entry.TaskID)
+	}
+
+	// A third call with the now-established taskID must also resume,
+	// via the primary task_id match (not the filename fallback).
+	id3, err := d.RecordStart("cube.gcode", "task-xyz", "", 0)
+	if err != nil {
+		t.Fatalf("third RecordStart: %v", err)
+	}
+	if id3 != id1 {
+		t.Fatalf("expected resume via task_id, got id3=%d want %d", id3, id1)
+	}
+	count, err = d.HistoryCount()
+	if err != nil {
+		t.Fatalf("HistoryCount: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 history row after third call, got %d", count)
+	}
+}
+
 // TestRecordStart_OrphanClose verifies that starting a new print with a
 // different task_id marks the previous open entry as 'interrupted'.
 func TestRecordStart_OrphanClose(t *testing.T) {
