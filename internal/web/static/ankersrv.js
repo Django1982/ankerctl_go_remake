@@ -2133,7 +2133,7 @@ $(function () {
                     tbody.html('<tr><td colspan="5" class="text-center text-muted py-4">No history yet</td></tr>');
                 }
                 data.entries.forEach(e => {
-                    const started = e.started_at ? new Date(e.started_at + "Z").toLocaleString() : "-";
+                    const started = e.started_at ? new Date(e.started_at).toLocaleString() : "-";
                     const safeFilename = escapeHtml(e.filename);
                     const reprintBtn = e.archive_relpath
                         ? `<button type="button" class="btn btn-sm btn-outline-primary history-reprint-btn"
