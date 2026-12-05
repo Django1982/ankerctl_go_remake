@@ -118,9 +118,16 @@ func isPlaceholder(filename string) bool {
 // a zero ID as "no record was created".
 //
 // If an open 'started' entry already exists for the given taskID it is
-// resumed (same semantics as the Python record_start). Any other open
-// entries are closed as 'interrupted' before the new row is inserted.
-// After insert, old entries are pruned (90-day retention, 500-row cap).
+// resumed (same semantics as the Python record_start). When taskID is
+// empty, or no row matches it yet, we fall back to resuming the most
+// recent open entry for the same filename — this covers the common
+// sequence where the initial RecordStart (e.g. on upload, before the
+// printer has reported anything) has no taskID, and a later
+// MQTT-driven RecordStart for the same job supplies one: the two calls
+// are recognized as the same job and the row is resumed (adopting the
+// taskID) instead of being orphaned. Any other open entries are closed
+// as 'interrupted' before the new row is inserted. After insert, old
+// entries are pruned (90-day retention, 500-row cap).
 //
 // archiveRelpath and archiveSize are optional — pass empty/0 if the archive
 // is not yet available.
@@ -138,30 +145,66 @@ func (d *DB) RecordStart(filename, taskID, archiveRelpath string, archiveSize in
 	var rowID int64
 
 	err := d.withTx(func(tx *sql.Tx) error {
-		// 1. Resume existing open entry for the same taskID.
+		// 1. Resume an existing open entry for this job: prefer an exact
+		// taskID match, then fall back to the most recent open entry for
+		// the same filename (handles the empty-taskID / not-yet-assigned
+		// cases described above).
+		var resumeID int64
+		var resumeFound bool
+
 		if taskID != "" {
 			var id int64
 			err := tx.QueryRow(
 				`SELECT id FROM print_history WHERE status='started' AND task_id=?`,
 				taskID,
 			).Scan(&id)
-			if err == nil {
-				d.log.Info("history: resuming existing entry", "id", id, "task_id", taskID)
-				rowID = id
-				// Update archive info if it was not yet stored.
-				if archiveRelpath != "" {
-					if _, err := tx.Exec(
-						`UPDATE print_history SET archive_relpath=COALESCE(archive_relpath, ?), archive_size=COALESCE(archive_size, ?) WHERE id=?`,
-						archiveRelpath, archiveSize, id,
-					); err != nil {
-						return fmt.Errorf("update archive on resume: %w", err)
-					}
+			switch {
+			case err == nil:
+				resumeID, resumeFound = id, true
+			case err == sql.ErrNoRows:
+				// No row with this taskID yet; try the filename fallback below.
+			default:
+				return fmt.Errorf("resume lookup by task_id: %w", err)
+			}
+		}
+
+		if !resumeFound && filename != "" {
+			var id int64
+			err := tx.QueryRow(
+				`SELECT id FROM print_history WHERE status='started' AND filename=? ORDER BY id DESC LIMIT 1`,
+				filename,
+			).Scan(&id)
+			switch {
+			case err == nil:
+				resumeID, resumeFound = id, true
+			case err == sql.ErrNoRows:
+				// No open entry for this filename either; fall through to orphan+insert.
+			default:
+				return fmt.Errorf("resume lookup by filename: %w", err)
+			}
+		}
+
+		if resumeFound {
+			d.log.Info("history: resuming existing entry", "id", resumeID, "task_id", taskID, "filename", filename)
+			rowID = resumeID
+			if taskID != "" {
+				if _, err := tx.Exec(
+					`UPDATE print_history SET task_id=COALESCE(task_id, ?) WHERE id=?`,
+					taskID, resumeID,
+				); err != nil {
+					return fmt.Errorf("update task_id on resume: %w", err)
 				}
-				return nil
 			}
-			if err != sql.ErrNoRows {
-				return fmt.Errorf("resume lookup: %w", err)
+			// Update archive info if it was not yet stored.
+			if archiveRelpath != "" {
+				if _, err := tx.Exec(
+					`UPDATE print_history SET archive_relpath=COALESCE(archive_relpath, ?), archive_size=COALESCE(archive_size, ?) WHERE id=?`,
+					archiveRelpath, archiveSize, resumeID,
+				); err != nil {
+					return fmt.Errorf("update archive on resume: %w", err)
+				}
 			}
+			return nil
 		}
 
 		// 2. Close any orphaned open entries.
