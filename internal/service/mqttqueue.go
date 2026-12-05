@@ -69,15 +69,24 @@ type MqttQueue struct {
 
 	history *db.DB
 
-	mu                     sync.Mutex
-	client                 mqttClient
-	clientFactory          mqttClientFactory
-	lastQuery              time.Time
-	queryInterval          time.Duration
-	pollInterval           time.Duration
-	printActive            bool
-	pendingHistory         bool
-	lastFilename           string
+	mu             sync.Mutex
+	client         mqttClient
+	clientFactory  mqttClientFactory
+	lastQuery      time.Time
+	queryInterval  time.Duration
+	pollInterval   time.Duration
+	printActive    bool
+	pendingHistory bool
+	lastFilename   string
+	// activeTaskID identifies the current in-flight print job for the
+	// print_history table. The MQTT protocol (ct=1000/1001/1044 payloads)
+	// carries no device-provided job/task identifier, so we synthesize one
+	// here: a fresh ID is generated on each genuine idle/aborted->printing
+	// transition (see handleCT1000) and cleared again when the job ends.
+	// Passing this through to every RecordStart/RecordFinish/RecordFail
+	// call lets history.go recognize repeated calls as updates to the same
+	// job instead of orphaning the row and inserting a duplicate.
+	activeTaskID           string
 	currentPrinterStat     int
 	lastMessageTime        time.Time
 	stopRequested          bool
@@ -193,6 +202,7 @@ func (q *MqttQueue) resetPrintStateLocked() {
 	q.printActive = false
 	q.pendingHistory = false
 	q.lastFilename = ""
+	q.activeTaskID = ""
 	q.stopRequested = false
 	q.currentPrinterStat = -1
 	q.lastMessageTime = time.Time{}
@@ -448,11 +458,12 @@ func (q *MqttQueue) handleCT1044(payload map[string]any) {
 	q.mu.Lock()
 	q.lastFilename = filename
 	shouldRecord := q.printActive && q.pendingHistory
+	recordTaskID := q.activeTaskID
 	q.pendingHistory = false
 	q.mu.Unlock()
 
 	if shouldRecord && q.history != nil {
-		if _, err := q.history.RecordStart(filename, "", "", 0); err != nil {
+		if _, err := q.history.RecordStart(filename, recordTaskID, "", 0); err != nil {
 			q.log.Warn("history record start failed", "filename", filename, "err", err)
 		}
 	}
@@ -468,19 +479,40 @@ func (q *MqttQueue) handleCT1000(payload map[string]any) {
 		changed      bool
 		shouldRecord bool
 		filename     string
+		recordTaskID string
+
+		// finishPending captures the data needed to close out the history
+		// row for the print that was active *before* this message, when
+		// this message is the idle/aborted transition that ends it. We
+		// only have one history-mutating call to make per message (this
+		// is the terminal state), so there is no lock-reentrancy concern
+		// in making it after unlocking below.
+		finishPending  bool
+		finishFailed   bool
+		finishReason   string
+		finishFilename string
+		finishTaskID   string
+		finishProgress int
 	)
 
 	q.mu.Lock()
 	changed = state != q.currentPrinterStat
+	wasActive := q.printActive
 	q.currentPrinterStat = state
 	switch state {
 	case mqttStatePrinting:
 		if !q.printActive {
 			q.printActive = true
+			// Synthesize a fresh job identity for this print (see the
+			// activeTaskID field doc). This is the only place a new one
+			// is minted — an idle/aborted->printing transition is the
+			// one event that reliably marks "a new print began".
+			q.activeTaskID = "print-" + uuid.NewString()
 			q.pendingStoredFilePath = ""
 			if q.lastFilename != "" {
 				shouldRecord = true
 				filename = q.lastFilename
+				recordTaskID = q.activeTaskID
 			} else {
 				q.pendingHistory = true
 			}
@@ -491,6 +523,22 @@ func (q *MqttQueue) handleCT1000(payload map[string]any) {
 			q.markFilamentRunoutLocked()
 		}
 	case mqttStateIdle, mqttStateAborted:
+		if wasActive {
+			finishPending = true
+			finishTaskID = q.activeTaskID
+			finishFilename = q.lastFilename
+			if q.printProgress != nil {
+				finishProgress = *q.printProgress
+			}
+			switch {
+			case state == mqttStateAborted:
+				finishFailed = true
+				finishReason = "aborted"
+			case q.stopRequested:
+				finishFailed = true
+				finishReason = "stopped"
+			}
+		}
 		q.printActive = false
 		q.pendingHistory = false
 		q.stopRequested = false
@@ -501,6 +549,7 @@ func (q *MqttQueue) handleCT1000(payload map[string]any) {
 		q.totalLayers = nil
 		q.timeElapsed = nil
 		q.timeRemaining = nil
+		q.activeTaskID = ""
 		q.clearFilamentIssueLocked()
 	}
 	q.mu.Unlock()
@@ -519,8 +568,18 @@ func (q *MqttQueue) handleCT1000(payload map[string]any) {
 	}
 
 	if shouldRecord && q.history != nil {
-		if _, err := q.history.RecordStart(filename, "", "", 0); err != nil {
+		if _, err := q.history.RecordStart(filename, recordTaskID, "", 0); err != nil {
 			q.log.Warn("history record start failed", "filename", filename, "err", err)
+		}
+	}
+
+	if finishPending && q.history != nil {
+		if finishFailed {
+			if err := q.history.RecordFail(finishFilename, finishReason, finishTaskID); err != nil {
+				q.log.Warn("history record fail failed", "filename", finishFilename, "reason", finishReason, "err", err)
+			}
+		} else if err := q.history.RecordFinish(finishFilename, finishProgress, finishTaskID); err != nil {
+			q.log.Warn("history record finish failed", "filename", finishFilename, "err", err)
 		}
 	}
 }
@@ -534,6 +593,7 @@ func (q *MqttQueue) handlePrintSchedule(payload map[string]any) {
 	var (
 		filename     string
 		shouldRecord bool
+		recordTaskID string
 	)
 
 	q.mu.Lock()
@@ -550,6 +610,7 @@ func (q *MqttQueue) handlePrintSchedule(payload map[string]any) {
 		shouldRecord = q.printActive && q.pendingHistory
 		if shouldRecord {
 			q.pendingHistory = false
+			recordTaskID = q.activeTaskID
 		}
 	}
 	if elapsed, ok := firstInt(msg.TotalTime, msg.Elapsed, msg.ElapsedTime); ok {
@@ -563,7 +624,7 @@ func (q *MqttQueue) handlePrintSchedule(payload map[string]any) {
 	q.mu.Unlock()
 
 	if shouldRecord && q.history != nil {
-		if _, err := q.history.RecordStart(filename, "", "", 0); err != nil {
+		if _, err := q.history.RecordStart(filename, recordTaskID, "", 0); err != nil {
 			q.log.Warn("history record start failed", "filename", filename, "err", err)
 		}
 	}
