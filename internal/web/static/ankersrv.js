@@ -2116,7 +2116,7 @@ $(function () {
                     tbody.html('<tr><td colspan="4" class="text-center text-muted py-4">No history yet</td></tr>');
                 }
                 data.entries.forEach(e => {
-                    const started = e.started_at ? new Date(e.started_at + "Z").toLocaleString() : "-";
+                    const started = e.started_at ? new Date(e.started_at).toLocaleString() : "-";
                     const safeFilename = escapeHtml(e.filename);
                     const row = `<tr>
                         <td class="text-truncate" style="max-width:200px;" title="${safeFilename}">${safeFilename}</td>
