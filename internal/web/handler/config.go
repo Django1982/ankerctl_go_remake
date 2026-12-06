@@ -172,6 +172,16 @@ func (h *Handler) ConfigLogin(w http.ResponseWriter, r *http.Request) {
 
 	// Step 4: Build config and apply DSK keys.
 	cfg := buildConfigFromLogin(loginMap, fdmData, region)
+
+	// An account can authenticate against a region that does not hold its
+	// printer bindings (issue #108). Saving would replace a working config
+	// with an empty printer list, so report it and keep the existing config.
+	if len(cfg.Printers) == 0 {
+		slog.Warn("cloud login returned no printers; config not saved",
+			"email", logging.RedactEmail(email), "region", region)
+		h.writeJSON(w, http.StatusOK, map[string]string{"error": noPrintersLoginMessage(region)})
+		return
+	}
 	for i := range cfg.Printers {
 		if key, ok := dskKeys[cfg.Printers[i].SN]; ok && key != "" {
 			cfg.Printers[i].P2PKey = key
@@ -245,6 +255,19 @@ func resolveLoginRegion(value string) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid login region")
 	}
+}
+
+// noPrintersLoginMessage explains a successful login that returned no
+// printers and suggests the other cloud region.
+func noPrintersLoginMessage(region string) string {
+	other := "eu"
+	if region == "eu" {
+		other = "us"
+	}
+	return fmt.Sprintf("Login succeeded, but the %s cloud region returned no printers for this account. "+
+		"Your printer may be registered in the %s region: select it under Cloud Region and log in again. "+
+		"The existing configuration was not changed.",
+		strings.ToUpper(region), strings.ToUpper(other))
 }
 
 // fdmSNs returns the list of station_sn values from the FDM list response.
