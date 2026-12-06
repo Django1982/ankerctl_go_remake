@@ -658,3 +658,171 @@ func TestMqttQueueFilamentRunoutHandlers(t *testing.T) {
 		t.Fatalf("filament snapshot should clear on idle, got %#v", snap["filament"])
 	}
 }
+
+// TestMqttQueue_ReconnectMidPrint_FinalizesHistoryOnEventualIdle reproduces
+// the real-world bug: WorkerStop/WorkerStart fire on every MQTT (re)connect
+// (confirmed via production logs — the service is also stopped/started by
+// ServiceManager's ref-counting whenever the last WS/HTTP consumer
+// disconnects and a new one reconnects), well before the printer's genuine
+// idle/aborted message arrives. Before the fix, WorkerStop unconditionally
+// wiped printActive/activeTaskID/lastFilename, so handleCT1000's
+// wasActive check was already false by the time the real idle message
+// showed up and RecordFinish never ran — leaving the print_history row
+// stuck at status "started" forever. This test drives WorkerStart ->
+// print -> WorkerStop (reconnect, no ResetOnNextStop) -> WorkerStart again
+// -> idle, and asserts the row still gets finalized.
+func TestMqttQueue_ReconnectMidPrint_FinalizesHistoryOnEventualIdle(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	client := &fakeMQTTClient{}
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		clientFactory:      func(context.Context) (mqttClient, error) { return client, nil },
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	if err := q.WorkerStart(); err != nil {
+		t.Fatalf("initial WorkerStart: %v", err)
+	}
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    33,
+		"fileName":    "benchy.gcode",
+	})
+
+	// Simulate a mid-print MQTT (re)connect: WorkerStop then WorkerStart,
+	// exactly as the framework does on every reconnect / ref-count churn.
+	// Nobody calls ResetOnNextStop here, mirroring the automatic/transient
+	// case (as opposed to an intentional printer switch or logout).
+	q.WorkerStop()
+	if err := q.WorkerStart(); err != nil {
+		t.Fatalf("post-reconnect WorkerStart: %v", err)
+	}
+
+	// Job identity must have survived the reconnect.
+	q.mu.Lock()
+	active := q.printActive
+	taskID := q.activeTaskID
+	filename := q.lastFilename
+	q.mu.Unlock()
+	if !active {
+		t.Fatalf("printActive should survive a reconnect mid-print")
+	}
+	if taskID == "" {
+		t.Fatalf("activeTaskID should survive a reconnect mid-print")
+	}
+	if filename != "benchy.gcode" {
+		t.Fatalf("lastFilename = %q, want benchy.gcode to survive a reconnect mid-print", filename)
+	}
+
+	// The printer's genuine idle message now arrives, after the reconnect.
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1 (no duplicate row from the reconnect)", len(rows))
+	}
+	if rows[0].Status != "finished" {
+		t.Fatalf("history status = %q, want finished (row must not be stuck in 'started' after a reconnect)", rows[0].Status)
+	}
+	if rows[0].FinishedAt == nil {
+		t.Fatalf("expected finished_at to be set after the post-reconnect idle message")
+	}
+	if rows[0].Progress != 33 {
+		t.Fatalf("history progress = %d, want 33", rows[0].Progress)
+	}
+}
+
+// TestMqttQueue_ResetOnNextStop_DiscardsJobIdentity verifies the escape
+// hatch used for intentional restarts (printer switch, logout, config/
+// server reload — see ServiceManager.RestartAll): calling ResetOnNextStop
+// before WorkerStop forces a full reset, so job identity from the old
+// session does not leak into the new one and a stray idle message
+// afterwards does not spuriously finalize the old row a second time.
+func TestMqttQueue_ResetOnNextStop_DiscardsJobIdentity(t *testing.T) {
+	historyDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open history db: %v", err)
+	}
+	defer historyDB.Close()
+
+	client := &fakeMQTTClient{}
+	q := &MqttQueue{
+		BaseWorker:         NewBaseWorker("mqttqueue"),
+		history:            historyDB,
+		clientFactory:      func(context.Context) (mqttClient, error) { return client, nil },
+		currentPrinterStat: -1,
+	}
+	q.BindHooks(q)
+
+	if err := q.WorkerStart(); err != nil {
+		t.Fatalf("initial WorkerStart: %v", err)
+	}
+
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStatePrinting,
+	})
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdPrintSchedule),
+		"progress":    10,
+		"fileName":    "benchy.gcode",
+	})
+
+	// Intentional restart: e.g. the user switched the active printer.
+	q.ResetOnNextStop()
+	q.WorkerStop()
+	if err := q.WorkerStart(); err != nil {
+		t.Fatalf("post-reset WorkerStart: %v", err)
+	}
+
+	q.mu.Lock()
+	active := q.printActive
+	taskID := q.activeTaskID
+	filename := q.lastFilename
+	q.mu.Unlock()
+	if active {
+		t.Fatalf("printActive should be cleared after ResetOnNextStop")
+	}
+	if taskID != "" {
+		t.Fatalf("activeTaskID should be cleared after ResetOnNextStop, got %q", taskID)
+	}
+	if filename != "" {
+		t.Fatalf("lastFilename should be cleared after ResetOnNextStop, got %q", filename)
+	}
+
+	// A stray idle message from whatever is now connected must not touch
+	// the old (already-abandoned) row.
+	q.handlePayload(map[string]any{
+		"commandType": int(protocol.MqttCmdEventNotify),
+		"value":       mqttStateIdle,
+	})
+
+	rows, err := historyDB.GetHistory(10, 0)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d, want 1", len(rows))
+	}
+	if rows[0].Status != "started" {
+		t.Fatalf("history status = %q, want started (ResetOnNextStop discards job identity, so the old row is simply abandoned, not finalized)", rows[0].Status)
+	}
+}

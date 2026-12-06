@@ -86,10 +86,14 @@ type MqttQueue struct {
 	// Passing this through to every RecordStart/RecordFinish/RecordFail
 	// call lets history.go recognize repeated calls as updates to the same
 	// job instead of orphaning the row and inserting a duplicate.
-	activeTaskID           string
-	currentPrinterStat     int
-	lastMessageTime        time.Time
-	stopRequested          bool
+	activeTaskID       string
+	currentPrinterStat int
+	lastMessageTime    time.Time
+	stopRequested      bool
+	// forceFullReset, when set via ResetOnNextStop, makes the next WorkerStop
+	// perform a full state reset (including job identity) instead of the
+	// default light, telemetry-only reset. See ResetOnNextStop's doc comment.
+	forceFullReset         bool
 	gcodeLayerCount        int
 	debugLogging           bool
 	lastStatePayload       map[string]any
@@ -198,17 +202,39 @@ func defaultMQTTClientFactory(cfgMgr *config.Manager, printerIndex int) mqttClie
 	}
 }
 
+// resetPrintStateLocked clears ALL in-memory print-job state, including job
+// identity (printActive, activeTaskID, lastFilename, pendingHistory,
+// stopRequested, printProgress). This is only correct when we are genuinely
+// no longer tracking any notion of an in-flight job: true process init, or an
+// intentional restart that invalidates job identity (e.g. switching the
+// active printer, logging out, or an explicit config/server reload — see
+// ResetOnNextStop). It must NOT run on every transient worker restart (MQTT
+// reconnect, or the service being stopped/started again by ServiceManager's
+// ref-counting as WS/HTTP consumers come and go), because the printer's
+// eventual genuine idle/aborted message needs printActive/activeTaskID/
+// lastFilename to still be set in order to finalize the print_history row
+// (see handleCT1000's idle/aborted branch and its wasActive check).
 func (q *MqttQueue) resetPrintStateLocked() {
 	q.printActive = false
 	q.pendingHistory = false
 	q.lastFilename = ""
 	q.activeTaskID = ""
 	q.stopRequested = false
+	q.printProgress = nil
+	q.resetTransientStateLocked()
+}
+
+// resetTransientStateLocked clears only connection-scoped telemetry that is
+// naturally stale after a (re)connect, while preserving the fields that
+// identify an in-flight print job (printActive, activeTaskID, lastFilename,
+// pendingHistory, stopRequested, printProgress) so that a reconnect mid-print
+// doesn't erase the job identity the eventual idle/aborted message needs to
+// finalize history.
+func (q *MqttQueue) resetTransientStateLocked() {
 	q.currentPrinterStat = -1
 	q.lastMessageTime = time.Time{}
 	q.gcodeLayerCount = 0
 	q.lastStatePayload = nil
-	q.printProgress = nil
 	q.printSpeed = nil
 	q.currentLayer = nil
 	q.totalLayers = nil
@@ -224,14 +250,34 @@ func (q *MqttQueue) resetPrintStateLocked() {
 	q.bedTempTarget = nil
 }
 
-// WorkerInit resets internal state.
+// WorkerInit resets internal state. This runs exactly once, before the first
+// ever WorkerStart, so a full reset (including job identity) is always
+// correct here.
 func (q *MqttQueue) WorkerInit() {
 	q.mu.Lock()
 	q.resetPrintStateLocked()
 	q.mu.Unlock()
 }
 
-// WorkerStart opens and connects an MQTT client.
+// ResetOnNextStop forces the next WorkerStop call to perform a full state
+// reset (clearing print-job identity) instead of the default light,
+// telemetry-only reset. Callers must invoke this before restarting the
+// service for a reason that invalidates any in-flight job identity — e.g.
+// switching the active printer or logging out — so that stale job state
+// (activeTaskID/lastFilename/printActive) from the old session isn't carried
+// into the new one. Do NOT call this for ordinary/transient restarts (MQTT
+// reconnects, ServiceManager ref-count churn): those must preserve job
+// identity so the eventual idle/aborted message can still finalize history.
+func (q *MqttQueue) ResetOnNextStop() {
+	q.mu.Lock()
+	q.forceFullReset = true
+	q.mu.Unlock()
+}
+
+// WorkerStart opens and connects an MQTT client. State is intentionally left
+// to WorkerStop/WorkerInit to decide (full vs. light reset) — see
+// resetPrintStateLocked's doc comment — so this only clears connection-scoped
+// telemetry, never job identity.
 func (q *MqttQueue) WorkerStart() error {
 	c, err := q.clientFactory(q.LoopContext())
 	if err != nil {
@@ -240,7 +286,7 @@ func (q *MqttQueue) WorkerStart() error {
 	q.mu.Lock()
 	q.client = c
 	q.lastQuery = time.Time{}
-	q.resetPrintStateLocked()
+	q.resetTransientStateLocked()
 	q.mu.Unlock()
 	return nil
 }
@@ -268,12 +314,25 @@ func (q *MqttQueue) WorkerRun(ctx context.Context) error {
 	}
 }
 
-// WorkerStop disconnects MQTT client.
+// WorkerStop disconnects the MQTT client. By default this performs only a
+// light, telemetry-only reset so that job identity (printActive,
+// activeTaskID, lastFilename, pendingHistory, stopRequested, printProgress)
+// survives a transient restart — e.g. an MQTT reconnect, or the service being
+// stopped/started again by ServiceManager's ref-counting as WS/HTTP consumers
+// come and go — and the printer's eventual genuine idle/aborted message can
+// still finalize the print_history row. Call ResetOnNextStop beforehand to
+// force a full reset when the restart is intentional and invalidates any
+// in-flight job identity (printer switch, logout, config/server reload).
 func (q *MqttQueue) WorkerStop() {
 	q.mu.Lock()
 	c := q.client
 	q.client = nil
-	q.resetPrintStateLocked()
+	if q.forceFullReset {
+		q.resetPrintStateLocked()
+		q.forceFullReset = false
+	} else {
+		q.resetTransientStateLocked()
+	}
 	q.zAxisRecoup = nil
 	q.mu.Unlock()
 	if c != nil {
