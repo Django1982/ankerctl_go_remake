@@ -142,7 +142,21 @@ func (m *ServiceManager) RefsSnapshot() map[string]int {
 	return out
 }
 
-// RestartAll restarts all registered services.
+// resettableJobIdentity is implemented by services (currently MqttQueue) that
+// track an in-flight print job's identity (e.g. activeTaskID/lastFilename)
+// across ordinary worker restarts — MQTT reconnects, or Borrow/Return
+// ref-count churn — and need an explicit signal when a restart instead comes
+// from something that invalidates that identity, such as switching the
+// active printer, logging out, or an explicit config/server reload.
+type resettableJobIdentity interface {
+	ResetOnNextStop()
+}
+
+// RestartAll restarts all registered services. Every current caller of
+// RestartAll represents an intentional, user-triggered restart (switching
+// printers, logging out, reloading config) rather than a transient one, so
+// any service that tracks in-flight job identity across restarts is told to
+// fully discard that identity instead of preserving it across this restart.
 func (m *ServiceManager) RestartAll() {
 	m.mu.Lock()
 	names := make([]string, len(m.order))
@@ -155,6 +169,9 @@ func (m *ServiceManager) RestartAll() {
 
 	for _, name := range names {
 		if svc, ok := svcs[name]; ok {
+			if r, ok := svc.(resettableJobIdentity); ok {
+				r.ResetOnNextStop()
+			}
 			svc.Restart()
 		}
 	}

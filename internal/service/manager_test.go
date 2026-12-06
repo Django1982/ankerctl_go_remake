@@ -19,6 +19,8 @@ type mockService struct {
 	handlers []func(any)
 	orderMu  *sync.Mutex
 	order    *[]string
+
+	resetOnNextStopCalls int
 }
 
 func newMockService(name string) *mockService {
@@ -93,6 +95,19 @@ func (s *mockService) VideoEnabled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.videoOn
+}
+
+// ResetOnNextStop satisfies the (unexported) resettableJobIdentity interface
+// used by RestartAll, so tests can verify RestartAll signals it on every
+// restart (see mqttqueue.go's MqttQueue.ResetOnNextStop for the production
+// implementation and why it matters: it is how an intentional restart
+// — printer switch, logout, config/server reload — tells MqttQueue to
+// discard in-flight print-job identity instead of preserving it, as it
+// would for an ordinary/transient restart).
+func (s *mockService) ResetOnNextStop() {
+	s.mu.Lock()
+	s.resetOnNextStopCalls++
+	s.mu.Unlock()
 }
 
 func TestManagerBorrowReturnRefCount(t *testing.T) {
@@ -230,5 +245,30 @@ func TestManagerShutdownBlocks(t *testing.T) {
 	}
 	if s := w2.State(); s != StateStopped {
 		t.Errorf("svc2 not stopped after Shutdown: %v", s)
+	}
+}
+
+// TestManagerRestartAllSignalsResetOnNextStop verifies that every RestartAll
+// call signals ResetOnNextStop on registered services that implement it,
+// before restarting them. RestartAll is only ever called for intentional,
+// user-triggered restarts (switching the active printer, logging out, an
+// explicit config/server reload — see internal/web/handler/selector.go and
+// config.go) that must discard any in-flight print-job identity a service
+// like MqttQueue is tracking, as opposed to an ordinary/transient restart
+// (MQTT reconnect, ServiceManager ref-count churn) which must preserve it.
+func TestManagerRestartAllSignalsResetOnNextStop(t *testing.T) {
+	mgr := NewServiceManager()
+	svc1 := newMockService("svc1")
+	svc2 := newMockService("svc2")
+	mgr.Register(svc1)
+	mgr.Register(svc2)
+
+	mgr.RestartAll()
+
+	if svc1.resetOnNextStopCalls != 1 {
+		t.Errorf("svc1 ResetOnNextStop calls = %d, want 1", svc1.resetOnNextStopCalls)
+	}
+	if svc2.resetOnNextStopCalls != 1 {
+		t.Errorf("svc2 ResetOnNextStop calls = %d, want 1", svc2.resetOnNextStopCalls)
 	}
 }
