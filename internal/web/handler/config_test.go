@@ -786,3 +786,25 @@ func TestConfigLogout_NilConfigManager(t *testing.T) {
 		t.Errorf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
 	}
 }
+
+func TestNoPrintersLoginMessage(t *testing.T) {
+	tests := []struct {
+		name      string
+		region    string
+		wantParts []string
+	}{
+		{name: "EU suggests US", region: "eu", wantParts: []string{"EU", "no printers", "US"}},
+		{name: "US suggests EU", region: "us", wantParts: []string{"US", "no printers", "EU"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := noPrintersLoginMessage(tc.region)
+			for _, part := range tc.wantParts {
+				if !strings.Contains(got, part) {
+					t.Errorf("noPrintersLoginMessage(%q) = %q, want to contain %q", tc.region, got, part)
+				}
+			}
+		})
+	}
+}
