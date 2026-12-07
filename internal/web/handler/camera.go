@@ -11,6 +11,7 @@ import (
 
 	"github.com/django1982/ankerctl/internal/model"
 	"github.com/django1982/ankerctl/internal/service"
+	"github.com/django1982/ankerctl/internal/util"
 )
 
 const (
@@ -67,7 +68,8 @@ func (h *Handler) CameraFrame(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := vq.CaptureSnapshot(r.Context(), tmpPath); err != nil {
-			h.writeError(w, http.StatusInternalServerError, fmt.Sprintf("snapshot failed: %v", err))
+			h.log.Error("snapshot failed", "err", err)
+			h.writeError(w, http.StatusInternalServerError, "snapshot failed")
 			return
 		}
 	case model.CameraSourceExternal:
@@ -132,8 +134,7 @@ func (h *Handler) CameraStream(w http.ResponseWriter, r *http.Request) {
 	switch effective {
 	case model.CameraSourcePrinter:
 		videoURL := h.printerVideoLoopbackURL()
-		apiKey := h.resolveAPIKey()
-		cmd = service.PrinterMJPEGCmd(ctx, videoURL, apiKey, fps, quality, scale)
+		cmd = service.PrinterMJPEGCmd(ctx, videoURL, util.InternalToken(), fps, quality, scale)
 	case model.CameraSourceExternal:
 		input := externalStreamInputURL(resolved)
 		if input == "" {
@@ -263,18 +264,6 @@ func (h *Handler) printerVideoLoopbackURL() string {
 		port = "4470"
 	}
 	return fmt.Sprintf("http://%s:%s/video?for_timelapse=1", host, port)
-}
-
-// resolveAPIKey returns the effective API key, or "" on any error.
-func (h *Handler) resolveAPIKey() string {
-	if h.cfg == nil {
-		return ""
-	}
-	key, err := h.cfg.ResolveAPIKey()
-	if err != nil {
-		return ""
-	}
-	return key
 }
 
 // logCameraStreamError logs an MJPEG streaming failure at debug level. These

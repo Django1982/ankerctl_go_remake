@@ -112,9 +112,10 @@ Services implement a lifecycle interface: `WorkerInit → WorkerStart → Worker
 
 HTTP server using chi/v5. Default listen: `127.0.0.1:4470`.
 
-**Auth rules** (must match Python exactly):
-- POST/DELETE: always require API key
-- Protected GET paths: `/api/ankerctl/server/reload`, `/api/debug/*`, `/api/settings/mqtt`, `/api/notifications/settings`
+**Auth rules** (when an API key is set):
+- Deny by default: only `/api/health`, `/api/version`, `/favicon.ico` and `/static/` are readable without a key
+- `?apikey=` on `/` creates a browser session; on every other path it authorizes that one request only
+- Writes and WebSocket handshakes from a foreign `Origin` are refused (also without an API key) unless `X-Api-Key` matches
 - `/api/ankerctl/config/upload` and `/api/ankerctl/config/login` are exempt when no printer is configured
 
 **Middleware order** (outer to inner): recovery → request-id → access-logging → security-headers → rate-limit → body-size-limit → require-printer → block-unsupported-device → auth

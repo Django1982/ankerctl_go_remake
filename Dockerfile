@@ -51,4 +51,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:4470/api/health || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["ankerctl", "webserver", "--listen", "0.0.0.0:4470"]
+# Not a --listen flag: that would silently override ANKERCTL_HOST / FLASK_HOST.
+ENV FLASK_HOST=0.0.0.0
+CMD ["ankerctl", "webserver"]

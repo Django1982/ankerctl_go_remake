@@ -27,6 +27,7 @@ func TestAuth_NoAPIKey_AllowsPost(t *testing.T) {
 	h := Auth(state)(okHandler())
 
 	r := httptest.NewRequest(http.MethodPost, "/api/printer/control", nil)
+	r.Host = "localhost"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 
@@ -131,15 +132,15 @@ func TestAuth_ApiKeyQuery_SetsCookieAndRedirects(t *testing.T) {
 	state := &authTestState{apiKey: "test-api-key-1234", login: true, sm: NewSessionManager([]byte("secret"))}
 	h := Auth(state)(okHandler())
 
-	r := httptest.NewRequest(http.MethodGet, "/api/history?apikey=test-api-key-1234&foo=1", nil)
+	r := httptest.NewRequest(http.MethodGet, "/?apikey=test-api-key-1234&foo=1", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 
 	if w.Code != http.StatusFound {
 		t.Fatalf("status = %d, want %d", w.Code, http.StatusFound)
 	}
-	if loc := w.Header().Get("Location"); loc != "/api/history?foo=1" {
-		t.Fatalf("location = %q, want %q", loc, "/api/history?foo=1")
+	if loc := w.Header().Get("Location"); loc != "/?foo=1" {
+		t.Fatalf("location = %q, want %q", loc, "/?foo=1")
 	}
 	if len(w.Result().Cookies()) == 0 {
 		t.Fatal("expected session cookie to be set")
@@ -272,12 +273,8 @@ func TestAuth_OpenGETPaths_TableDriven(t *testing.T) {
 		path string
 	}{
 		{"health", "/api/health"},
-		{"config_upload_get", "/api/ankerctl/config/upload"},
-		{"config_login_get", "/api/ankerctl/config/login"},
-		{"root", "/"},
+		{"version", "/api/version"},
 		{"static_asset", "/static/app.js"},
-		// Adjacent but distinct path — must NOT be caught by a naive prefix match.
-		{"printer_root_not_a_match", "/api/printer/status"},
 	}
 
 	for _, tc := range cases {

@@ -81,7 +81,8 @@ func (h *Handler) FilamentUpdate(w http.ResponseWriter, r *http.Request) {
 	sanitizeFilamentPayload(payload)
 	profile, err := h.db.UpdateFilament(id, payload)
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, err.Error())
+		h.log.Error("filament update failed", "err", err)
+		h.writeError(w, http.StatusInternalServerError, "failed to update profile")
 		return
 	}
 	if profile == nil {

@@ -83,20 +83,6 @@ func TestNormalizeGCodeLines(t *testing.T) {
 	}
 }
 
-func TestUnsafeGCodePrefixes(t *testing.T) {
-	// Verify all documented unsafe prefixes are present
-	expected := []string{"G0", "G1", "G28", "G29", "G91", "G90"}
-	for _, prefix := range expected {
-		if _, ok := unsafeGCodePrefixes[prefix]; !ok {
-			t.Errorf("expected unsafe prefix %q not found in unsafeGCodePrefixes", prefix)
-		}
-	}
-	// Verify exact count
-	if len(unsafeGCodePrefixes) != len(expected) {
-		t.Errorf("unsafeGCodePrefixes has %d entries, want %d", len(unsafeGCodePrefixes), len(expected))
-	}
-}
-
 func TestPrinterGCode_EmptyBody(t *testing.T) {
 	h := &Handler{
 		svc: service.NewServiceManager(),
@@ -359,7 +345,7 @@ func TestPrinterControl_AllowlistCompleteness(t *testing.T) {
 }
 
 func TestPrinterGCode_UnsafeGCodeBlocking(t *testing.T) {
-	// This test verifies that the unsafeGCodePrefixes check works at the
+	// This test verifies that the mid-print guard works at the
 	// normalization/parsing level. We cannot fully test the IsPrinting path
 	// without a wired-up MqttQueue with a mock client, but we verify the
 	// gcode lines are correctly parsed and would be blocked.
@@ -377,10 +363,8 @@ func TestPrinterGCode_UnsafeGCodeBlocking(t *testing.T) {
 			t.Errorf("normalizeGCodeLines(%q) returned empty", code)
 			continue
 		}
-		parts := strings.Fields(lines[0])
-		cmd := strings.ToUpper(parts[0])
-		if _, blocked := unsafeGCodePrefixes[cmd]; !blocked {
-			t.Errorf("expected %q (from %q) to be in unsafeGCodePrefixes", cmd, code)
+		if !isUnsafeWhilePrinting(lines[0]) {
+			t.Errorf("expected %q to be blocked", code)
 		}
 	}
 
@@ -389,7 +373,6 @@ func TestPrinterGCode_UnsafeGCodeBlocking(t *testing.T) {
 		"M104 S200",
 		"M140 S60",
 		"M106 S255",
-		"M84",
 		"M420 V",
 	}
 	for _, code := range safeCodes {
@@ -398,10 +381,8 @@ func TestPrinterGCode_UnsafeGCodeBlocking(t *testing.T) {
 			t.Errorf("normalizeGCodeLines(%q) returned empty", code)
 			continue
 		}
-		parts := strings.Fields(lines[0])
-		cmd := strings.ToUpper(parts[0])
-		if _, blocked := unsafeGCodePrefixes[cmd]; blocked {
-			t.Errorf("expected %q (from %q) to NOT be in unsafeGCodePrefixes", cmd, code)
+		if isUnsafeWhilePrinting(lines[0]) {
+			t.Errorf("expected %q to be allowed", code)
 		}
 	}
 }

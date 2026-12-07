@@ -36,7 +36,8 @@ $(function () {
         document.documentElement.style.setProperty('--bs-link-color-rgb', `${r}, ${g}, ${b}`);
     }
 
-    if (typeof initialAccentColor !== 'undefined' && initialAccentColor) {
+    const initialAccentColor = document.querySelector('meta[name="accent-color"]')?.content;
+    if (initialAccentColor) {
         applyAccentColor(initialAccentColor);
     }
 
@@ -188,6 +189,11 @@ $(function () {
         return `${size.toFixed(precision)} ${units[unit]}`;
     }
 
+    document.addEventListener("submit", (e) => {
+        const question = e.target.dataset.confirm;
+        if (question && !confirm(question)) e.preventDefault();
+    });
+
     function flash_message(message, category = "info", timeout = 7500) {
         const messages = $("#messages");
         if (!messages.length) {
@@ -221,10 +227,9 @@ $(function () {
      * @returns {string} HTML-escaped string
      */
     function escapeHtml(str) {
-        const node = document.createTextNode(String(str));
-        const div = document.createElement("div");
-        div.appendChild(node);
-        return div.innerHTML;
+        // Quotes too: the result is also used inside HTML attributes.
+        const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+        return String(str).replace(/[&<>"']/g, (c) => entities[c]);
     }
 
     /**
@@ -3495,7 +3500,7 @@ $(function () {
                         <td class="text-muted small">${safeBrand}</td>
                         <td>${p.nozzle_temp_other_layer ?? p.nozzle_temp ?? "-"}&thinsp;°C</td>
                         <td>${p.bed_temp_other_layer ?? p.bed_temp ?? "-"}&thinsp;°C</td>
-                        <td>${p.filament_diameter}&thinsp;mm</td>
+                        <td>${escapeHtml(p.filament_diameter)}&thinsp;mm</td>
                         <td class="text-end" style="white-space:nowrap;">
                             <div class="d-flex gap-1 justify-content-end">
                                 <button class="btn btn-sm btn-outline-secondary filament-edit" data-id="${safeId}" title="Edit">

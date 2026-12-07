@@ -149,7 +149,11 @@ For Docker, set `ANKERCTL_API_KEY` in your `.env` file.
 - **Slicer:** Enter the key as the API Key in the printer settings (sent as `X-Api-Key` header)
 - **Browser:** Append `?apikey=your-key` to the URL once -- a session cookie is set automatically
 - **No key set** = no authentication (backwards compatible, default behavior)
-- The WebUI is always readable (status, video, etc.) -- the key is only required for write operations
+- With a key set, everything except `/api/health` and `/api/version` requires it, including the web UI and the video stream
+- `?apikey=` creates a browser session only on `/`; elsewhere it authorizes that single request
+- Ten wrong keys lock the sending address out for five minutes; changing the key signs all browsers out
+
+**Browser protections (always on, also without a key):** writes and WebSocket connections from other web origins are refused. A reverse proxy must pass the original `Host` header through. Without a key, requests are also refused when the host name is a public domain (DNS rebinding protection); IP addresses and local names work, others go in `ANKERCTL_ALLOWED_HOSTS`.
 
 ### Printing from PrusaSlicer
 
@@ -175,7 +179,7 @@ See [`.env.example`](.env.example) for a complete, commented template.
 | `UPLOAD_MAX_MB` | `2048` | Max upload size in MB |
 | `UPLOAD_RATE_MBPS` | `10` | Upload speed (Mbit/s): 5, 10, 25, 50, 100 |
 | **Security** | | |
-| `ANKERCTL_API_KEY` | *(unset)* | API key for write operations |
+| `ANKERCTL_API_KEY` | *(unset)* | API key for the web UI and API |
 | **Features** | | |
 | `ANKERCTL_DEV_MODE` | `false` | Enable debug endpoints |
 | `ANKERCTL_LOG_DIR` | *(unset)* | Log file directory |

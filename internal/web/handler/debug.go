@@ -176,6 +176,11 @@ func (h *Handler) DebugLogsContent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !strings.HasSuffix(filename, ".log") {
+		h.writeError(w, http.StatusBadRequest, "Invalid filename")
+		return
+	}
+
 	// Serve the virtual "live.log" from the ring buffer.
 	if filename == liveLogFilename {
 		var content string

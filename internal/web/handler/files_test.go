@@ -87,7 +87,7 @@ func TestFetchPrinterFilePreview(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"image/png; charset=utf-8"}},
-				Body:       io.NopCloser(strings.NewReader("pngbytes")),
+				Body:       io.NopCloser(strings.NewReader("\x89PNG\r\n\x1a\n")),
 			}, nil
 		}),
 	}
@@ -96,8 +96,8 @@ func TestFetchPrinterFilePreview(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchPrinterFilePreview: %v", err)
 	}
-	if string(data) != "pngbytes" {
-		t.Fatalf("data = %q, want pngbytes", string(data))
+	if string(data) != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("data = %q, want PNG signature", string(data))
 	}
 	if contentType != "image/png" {
 		t.Fatalf("contentType = %q, want image/png", contentType)

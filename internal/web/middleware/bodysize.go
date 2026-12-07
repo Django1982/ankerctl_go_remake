@@ -2,6 +2,8 @@ package middleware
 
 import "net/http"
 
+const maxSmallBodyBytes = 1 << 20
+
 // BodySizeLimit limits request body size for body-carrying HTTP methods.
 func BodySizeLimit(maxBytes int64) func(http.Handler) http.Handler {
 	if maxBytes <= 0 {
@@ -19,7 +21,12 @@ func BodySizeLimit(maxBytes int64) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			limit := maxBytes
+			// Only G-code uploads are large; everything else is small JSON or a login file.
+			if r.URL.Path != "/api/files/local" {
+				limit = min(maxBytes, maxSmallBodyBytes)
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			next.ServeHTTP(w, r)
 		})
 	}

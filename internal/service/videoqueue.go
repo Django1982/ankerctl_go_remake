@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/django1982/ankerctl/internal/pppp/protocol"
+	"github.com/django1982/ankerctl/internal/util"
 )
 
 const (
@@ -325,12 +326,12 @@ func (q *VideoQueue) CaptureSnapshot(ctx context.Context, outputPath string) err
 	}
 
 	url := videoLoopbackURL()
-	args := []string{"-loglevel", "error", "-nostdin", "-y", "-f", "h264", "-i", url, "-frames:v", "1", outputPath}
+	args := []string{"-loglevel", "error", "-nostdin", "-y", "-f", "h264", "-headers", util.InternalTokenHeader + ": " + util.InternalToken() + "\r\n", "-i", url, "-frames:v", "1", outputPath}
 	if err := q.runFFmpeg(ctx, args); err == nil {
 		return nil
 	}
 
-	fallback := []string{"-loglevel", "error", "-nostdin", "-y", "-i", url, "-frames:v", "1", outputPath}
+	fallback := []string{"-loglevel", "error", "-nostdin", "-y", "-headers", util.InternalTokenHeader + ": " + util.InternalToken() + "\r\n", "-i", url, "-frames:v", "1", outputPath}
 	if err := q.runFFmpeg(ctx, fallback); err != nil {
 		return fmt.Errorf("videoqueue: snapshot ffmpeg failed: %w", err)
 	}
@@ -547,9 +548,6 @@ func videoLoopbackURL() string {
 	}
 
 	url := fmt.Sprintf("http://%s:%s/video?for_timelapse=1", host, port)
-	if apiKey := strings.TrimSpace(os.Getenv("ANKERCTL_API_KEY")); apiKey != "" {
-		url += "&apikey=" + apiKey
-	}
 	return url
 }
 
