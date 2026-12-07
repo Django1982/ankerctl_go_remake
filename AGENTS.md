@@ -44,7 +44,9 @@ Git history follows a strict phase-based and task-based structure:
 
 ## Technical Integrity & Review (MANDATORY)
 - **Zero-Tolerance-Policy:** No unverified or unformatted code. All new logic MUST be backed by table-driven tests (protocol/crypto) or functional tests.
-- **Peer-Review-Pflicht:** Every implementation phase or significant feature branch MUST undergo a final cross-check by a second agent (e.g., Gemini CLI) before merging into `main`.
+- **Peer-Review-Pflicht:** Every implementation phase or significant feature branch MUST undergo a final cross-check by a second agent (e.g., Antigravity CLI, `agy`) before merging into `main`. Run it with `agy --mode plan --sandbox -p "<review instructions>
+
+$(git diff main...HEAD)"`. Headless `agy` cannot ask for permissions, so pass the diff in the prompt; never use `--dangerously-skip-permissions` for a review.
 - **Cross-Check Scope:** The reviewer must verify (1) layering compliance, (2) security mandates (no secrets in logs), (3) 1:1 parity with Python logic, and (4) bit-exactness of protocol/crypto implementations.
 - **Non-Interactive Execution:** Always use non-interactive flags (e.g., `git merge --no-edit`) for shell commands to prevent environment hangs.
 

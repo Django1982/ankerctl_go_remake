@@ -34,7 +34,9 @@ go vet ./...
 ## Mandates (CRITICAL)
 
 - **Zero-Tolerance-Policy:** No unverified/untested code in `main`. All protocol/crypto logic MUST have table-driven tests.
-- **Peer-Review-Pflicht:** Feature branches MUST be cross-checked by another agent (Gemini CLI) for compliance (layering, security, bit-exactness) before merging.
+- **Peer-Review-Pflicht:** Feature branches MUST be cross-checked by another agent (Antigravity CLI, `agy`) for compliance (layering, security, bit-exactness) before merging. Run it with `agy --mode plan --sandbox -p "<review instructions>
+
+$(git diff main...HEAD)"`. Headless `agy` cannot ask for permissions, so pass the diff in the prompt; never use `--dangerously-skip-permissions` for a review.
 - **Security:** Never log `auth_token`, `mqtt_key`, or `api_key`. Use `logging.Redact()` for payloads.
 - **Layering:** Never import upward across internal package layers (see Architecture).
 - **Automation:** Prefer non-interactive commands (e.g., `git merge --no-edit`, `npm --yes`) to avoid hangs.
