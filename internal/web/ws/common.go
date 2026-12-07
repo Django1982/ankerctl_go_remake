@@ -60,7 +60,7 @@ func New(services *service.ServiceManager, st state, logger *slog.Logger) *Handl
 		services:  services,
 		state:     st,
 		log:       logger.With("component", "ws"),
-		upgrader:  websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }},
+		upgrader:  websocket.Upgrader{}, // default CheckOrigin: Origin must match Host
 		ppppProbe: &ppppSharedProbe{},
 	}
 	if vs, ok := st.(videoState); ok {

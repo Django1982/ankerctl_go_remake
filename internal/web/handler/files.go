@@ -4,19 +4,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/django1982/ankerctl/internal/service"
 	"github.com/django1982/ankerctl/internal/util"
 )
 
-var printerFilePreviewHTTPClient = &http.Client{Timeout: 10 * time.Second}
+// The preview URL comes from printer data and is untrusted: only public
+// addresses are dialled, checked after DNS resolution and on every redirect.
+var printerFilePreviewHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{Control: refuseNonPublicAddr}).DialContext,
+	},
+}
+
+const maxPreviewBytes = 5 << 20
+
+// cgnatPrefix also covers Tailscale addresses.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func refuseNonPublicAddr(_, address string, _ syscall.RawConn) error {
+	addr, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid preview address: %w", err)
+	}
+	ip := addr.Addr().Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || cgnatPrefix.Contains(ip) {
+		return fmt.Errorf("preview address %s is not public", ip)
+	}
+	return nil
+}
 
 func validateStoredFilePath(filePath, source string) (string, string, error) {
 	normalizedPath := strings.TrimSpace(filePath)
@@ -62,20 +88,20 @@ func fetchPrinterFilePreview(previewURL string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("Preview image request failed with HTTP %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPreviewBytes+1))
 	if err != nil {
 		return nil, "", fmt.Errorf("Preview image request failed: %w", err)
 	}
 
-	contentType := "image/jpeg"
-	if rawType := strings.TrimSpace(resp.Header.Get("Content-Type")); rawType != "" {
-		if parsedType, _, err := mime.ParseMediaType(rawType); err == nil && parsedType != "" {
-			contentType = parsedType
-		} else {
-			contentType = rawType
-		}
+	if len(data) > maxPreviewBytes {
+		return nil, "", fmt.Errorf("Preview image is too large")
 	}
-
+	// Trust the bytes, not the upstream header: a text/html answer would run
+	// as a page in the ankerctl origin.
+	contentType := http.DetectContentType(data)
+	if !strings.HasPrefix(contentType, "image/") {
+		return nil, "", fmt.Errorf("Preview is not an image")
+	}
 	return data, contentType, nil
 }
 

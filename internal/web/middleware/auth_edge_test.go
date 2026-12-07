@@ -26,7 +26,7 @@ func TestAuth_QueryAPIKey_OnlyParam_StrippedFromRedirect(t *testing.T) {
 	h := Auth(state)(okHandler())
 
 	// When apikey is the ONLY query parameter, redirect should be the path alone.
-	r := httptest.NewRequest(http.MethodGet, "/dashboard?apikey=test-api-key-1234", nil)
+	r := httptest.NewRequest(http.MethodGet, "/?apikey=test-api-key-1234", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 
@@ -34,8 +34,8 @@ func TestAuth_QueryAPIKey_OnlyParam_StrippedFromRedirect(t *testing.T) {
 		t.Fatalf("status = %d, want %d", w.Code, http.StatusFound)
 	}
 	loc := w.Header().Get("Location")
-	if loc != "/dashboard" {
-		t.Fatalf("location = %q, want %q", loc, "/dashboard")
+	if loc != "/" {
+		t.Fatalf("location = %q, want %q", loc, "/")
 	}
 }
 
@@ -135,7 +135,7 @@ func TestAuth_HeaderAndQueryBothSet(t *testing.T) {
 
 	t.Run("correct query key takes precedence with redirect", func(t *testing.T) {
 		// Query key is checked BEFORE header. A correct query key triggers redirect.
-		r := httptest.NewRequest(http.MethodGet, "/api/health?apikey=test-api-key-1234", nil)
+		r := httptest.NewRequest(http.MethodGet, "/?apikey=test-api-key-1234", nil)
 		r.Header.Set("X-Api-Key", "wrong-key")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
@@ -298,8 +298,7 @@ func TestAuth_SetupPaths_BothExemptWhenNotLoggedIn(t *testing.T) {
 	}
 }
 
-func TestAuth_QueryAPIKey_POST_RedirectsOnMatch(t *testing.T) {
-	// Even for POST requests, a correct query API key triggers a redirect.
+func TestAuth_QueryAPIKey_POST_PassesThrough(t *testing.T) {
 	state := &authTestState{apiKey: "test-api-key-1234", login: true, sm: NewSessionManager([]byte("secret"))}
 	h := Auth(state)(okHandler())
 
@@ -307,12 +306,11 @@ func TestAuth_QueryAPIKey_POST_RedirectsOnMatch(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 
-	if w.Code != http.StatusFound {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusFound)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
 	}
-	loc := w.Header().Get("Location")
-	if loc != "/api/printer/control" {
-		t.Fatalf("location = %q, want %q", loc, "/api/printer/control")
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("API requests must not mint a browser session")
 	}
 }
 
@@ -361,23 +359,6 @@ func TestAuth_WebSocketUpgrade_QueryAPIKey_PassesThrough(t *testing.T) {
 	}
 	if w.Code != http.StatusOK {
 		t.Fatalf("WS upgrade with valid ?apikey= should pass through, got %d", w.Code)
-	}
-}
-
-// TestAuth_NonWebSocketUpgrade_QueryAPIKey_Redirects verifies that a plain
-// HTTP GET (no Upgrade header) with ?apikey= still gets the session-cookie
-// redirect behaviour for browser flows.
-func TestAuth_NonWebSocketUpgrade_QueryAPIKey_Redirects(t *testing.T) {
-	state := &authTestState{apiKey: "test-api-key-1234", login: true, sm: NewSessionManager([]byte("secret"))}
-	h := Auth(state)(okHandler())
-
-	r := httptest.NewRequest(http.MethodGet, "/api/history?apikey=test-api-key-1234", nil)
-	// No Upgrade header — plain browser redirect flow.
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-
-	if w.Code != http.StatusFound {
-		t.Fatalf("plain GET with ?apikey= should redirect to set session cookie, got %d", w.Code)
 	}
 }
 

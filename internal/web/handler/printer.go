@@ -3,20 +3,37 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/django1982/ankerctl/internal/service"
 )
 
-var unsafeGCodePrefixes = map[string]struct{}{
-	"G0": {}, "G1": {}, "G28": {}, "G29": {}, "G91": {}, "G90": {},
+var unsafeGCodes = map[string]bool{
+	"G0": true, "G1": true, "G2": true, "G3": true, "G28": true, "G29": true, "G90": true, "G91": true,
+	"M112": true, "M502": true,
+}
+
+// gcodePattern accepts the spellings firmware accepts: an optional line number,
+// leading zeros and no space before the first parameter.
+var gcodePattern = regexp.MustCompile(`^(?:N\s*\d+\s*)?([GM])\s*0*(\d+)(.*)$`)
+
+var levelingOffPattern = regexp.MustCompile(`S\s*0*(?:\.0*)?(?:[^\d.]|$)`)
+
+func isUnsafeWhilePrinting(line string) bool {
+	m := gcodePattern.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(line)))
+	if m == nil {
+		return false
+	}
+	code := m[1] + m[2]
+	return unsafeGCodes[code] || (code == "M420" && levelingOffPattern.MatchString(m[3]))
 }
 
 // normalizeGCodeLines strips inline comments and blank lines, matching
 // Python's cli.util.normalize_gcode_lines behaviour.
 func normalizeGCodeLines(gcode string) []string {
 	var out []string
-	for _, raw := range strings.Split(gcode, "\n") {
+	for _, raw := range strings.Split(strings.ReplaceAll(gcode, "\r", "\n"), "\n") {
 		line := strings.TrimSpace(strings.SplitN(raw, ";", 2)[0])
 		if line != "" {
 			out = append(out, line)
@@ -57,8 +74,7 @@ func (h *Handler) PrinterGCode(w http.ResponseWriter, r *http.Request) {
 
 	if mqtt.IsPrinting() {
 		for _, line := range lines {
-			parts := strings.Fields(line)
-			if _, blocked := unsafeGCodePrefixes[strings.ToUpper(parts[0])]; blocked {
+			if isUnsafeWhilePrinting(line) {
 				h.writeError(w, http.StatusConflict, "Motion commands blocked while printing")
 				return
 			}

@@ -46,6 +46,8 @@ func NewClient(settings model.AppriseConfig) *Client {
 		lookupHost: net.LookupHost,
 		http: &http.Client{
 			Timeout: defaultTimeout,
+			// A redirect would forward the notification and its key elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }

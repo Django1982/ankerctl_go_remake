@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/django1982/ankerctl/internal/model"
@@ -48,6 +49,8 @@ func (h *Handler) SettingsLauncherBat(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprint(w, script)
 }
 
+var launcherDirPattern = regexp.MustCompile(`^(?:[A-Za-z]:\\|\\\\)[^"&|<>^()!%\x00-\x1f]*$`)
+
 // buildWindowsLauncherBat produces the .bat script content for the given
 // install directory. Mirrors Python's _build_windows_launcher_bat exactly,
 // including %‐escaping and CRLF line endings.
@@ -56,15 +59,12 @@ func buildWindowsLauncherBat(installDir string) (string, error) {
 	if installDir == "" {
 		return "", fmt.Errorf("Install directory is required.")
 	}
-	if strings.ContainsAny(installDir, "\"") {
-		return "", fmt.Errorf("Install directory cannot contain double quotes.")
+	// The path ends up in a batch file, so cmd.exe metacharacters are refused
+	// rather than escaped.
+	if !launcherDirPattern.MatchString(installDir) {
+		return "", fmt.Errorf("Install directory must be an absolute drive or UNC path without special characters such as & | ^ ( ) %% !")
 	}
-	if strings.ContainsAny(installDir, "\r\n\x00") {
-		return "", fmt.Errorf("Install directory cannot contain newline or null characters.")
-	}
-
-	// Escape % signs so the batch file doesn't expand them as env-var tokens.
-	escapedDir := strings.ReplaceAll(installDir, "%", "%%")
+	escapedDir := installDir
 
 	lines := []string{
 		"@echo off",
@@ -271,6 +271,7 @@ func (h *Handler) SettingsMQTTGet(w http.ResponseWriter, _ *http.Request) {
 	if cfg != nil {
 		ha = cfg.HomeAssistant
 	}
+	ha.MQTTPassword = maskSecret(ha.MQTTPassword)
 	h.writeJSON(w, http.StatusOK, map[string]any{"home_assistant": ha})
 }
 
@@ -291,6 +292,8 @@ func (h *Handler) SettingsMQTTUpdate(w http.ResponseWriter, r *http.Request) {
 		haPayload = m
 	}
 
+	dropPlaceholder(haPayload, "mqtt_password")
+
 	var updated model.HomeAssistantConfig
 	err := h.cfg.Modify(func(cfg *model.Config) (*model.Config, error) {
 		if cfg == nil {
@@ -310,6 +313,7 @@ func (h *Handler) SettingsMQTTUpdate(w http.ResponseWriter, r *http.Request) {
 		ha.Configure(updated)
 	}
 
+	updated.MQTTPassword = maskSecret(updated.MQTTPassword)
 	h.writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "home_assistant": updated})
 }
 

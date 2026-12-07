@@ -262,7 +262,8 @@ func (h *Handler) SnapshotCapture(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	if err := vq.CaptureSnapshot(r.Context(), tmpPath); err != nil {
-		h.writeError(w, http.StatusInternalServerError, fmt.Sprintf("snapshot failed: %v", err))
+		h.log.Error("snapshot failed", "err", err)
+		h.writeError(w, http.StatusInternalServerError, "snapshot failed")
 		return
 	}
 

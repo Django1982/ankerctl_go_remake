@@ -6,47 +6,23 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/django1982/ankerctl/internal/util"
 )
 
-var protectedGETPaths = map[string]bool{
-	"/api/ankerctl/server/reload":             true,
-	"/api/console/logs":                       true,
-	"/api/debug/state":                        true,
-	"/api/debug/logs":                         true,
-	"/api/debug/services":                     true,
-	"/api/camera/frame":                       true,
-	"/api/camera/stream":                      true,
-	"/api/snapshot":                           true,
-	"/api/settings/mqtt":                      true,
-	"/api/settings/filament-service":          true,
-	"/api/settings/filament-service/advanced": true,
-	"/api/settings/timelapse":                 true,
-	"/api/settings/camera":                    true,
-	"/api/notifications/settings":             true,
-	"/api/printers":                           true,
-	"/api/printer/bed-leveling":               true,
-	"/api/printer/bed-leveling/last":          true,
-	"/api/printer/settings-summary":           true,
-	"/api/printer/z-offset":                   true,
-	"/api/filaments":                          true,
-	"/api/filaments/service/swap":             true,
-	"/api/history":                            true,
-	"/api/timelapses":                         true,
-	"/api/timelapse-snapshots":                true,
-	// WebSocket endpoints that stream sensitive printer data must require auth.
-	"/ws/video":      true,
-	"/ws/mqtt":       true,
-	"/ws/upload":     true,
-	"/ws/ctrl":       true,
-	"/ws/pppp-state": true,
+// publicGETPaths lists everything readable without a key once one is configured.
+// Reads are denied by default: new endpoints are protected unless added here.
+var publicGETPaths = map[string]bool{
+	"/api/health":  true,
+	"/api/version": true,
+	"/favicon.ico": true,
 }
 
-// protectedGETPrefixes covers dynamic path segments that require auth on all sub-paths.
-var protectedGETPrefixes = []string{
-	"/api/debug/",
-	"/api/timelapse/",
-	"/api/timelapse-snapshot/",
-}
+const lockedPage = `<!doctype html><meta charset="utf-8"><title>ankerctl</title>
+<p>This server requires an API key. Open <code>/?apikey=YOUR_KEY</code> once to sign in.</p>
+`
 
 var setupPaths = map[string]bool{
 	"/api/ankerctl/config/upload": true,
@@ -62,9 +38,23 @@ type AuthState interface {
 
 // Auth enforces API key and session-based auth with Python-compatible rules.
 func Auth(state AuthState) func(http.Handler) http.Handler {
+	failures := newKeyThrottle()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			apiKey := state.APIKey()
+			// Checked before any auth shortcut: it also protects installs without a key.
+			if (!isPublicMethod(r.Method) || isWebSocketUpgrade(r)) &&
+				!(apiKey != "" && secureEquals(r.Header.Get("X-Api-Key"), apiKey)) &&
+				!isSameOrigin(r) {
+				writeJSONError(w, http.StatusForbidden, "Cross-origin request refused")
+				return
+			}
+			headerKey, queryKey := r.Header.Get("X-Api-Key"), r.URL.Query().Get("apikey")
+			// An <img> on a foreign page can issue this GET, so ask where it came from.
+			if r.URL.Path == reloadPath && isForeignReload(state, r, apiKey) {
+				writeJSONError(w, http.StatusForbidden, "Cross-origin request refused")
+				return
+			}
 			if apiKey == "" {
 				next.ServeHTTP(w, r)
 				return
@@ -75,14 +65,28 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 				return
 			}
 
-			if keyFromQuery := r.URL.Query().Get("apikey"); keyFromQuery != "" {
+			if r.URL.Path == "/video" && secureEquals(r.Header.Get(util.InternalTokenHeader), util.InternalToken()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if headerKey != "" || queryKey != "" {
+				client := clientIP(r)
+				if failures.locked(client) {
+					writeJSONError(w, http.StatusTooManyRequests, "Too many wrong API keys")
+					return
+				}
+				if !secureEquals(headerKey, apiKey) && !secureEquals(queryKey, apiKey) {
+					failures.add(client)
+				}
+			}
+
+			if keyFromQuery := queryKey; keyFromQuery != "" {
 				if secureEquals(keyFromQuery, apiKey) {
-					// WebSocket upgrade requests must not be redirected — the browser
-					// WS client does not follow HTTP redirects and the upgrade would
-					// fail silently. Pass the request through directly so the upgrade
-					// succeeds, and omit the session-cookie step (WS clients re-auth
-					// via ?apikey= on every connection anyway).
-					if isWebSocketUpgrade(r) {
+					// Only the page turns a URL key into a browser session. API and
+					// stream clients (ffmpeg, Home Assistant, WebSockets) are served
+					// directly: they keep no cookie to survive a redirect.
+					if r.URL.Path != "/" {
 						next.ServeHTTP(w, r)
 						return
 					}
@@ -100,7 +104,7 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 				return
 			}
 
-			if isPublicMethod(r.Method) && !isProtectedGETPath(r.URL.Path) {
+			if isPublicMethod(r.Method) && publicGETPaths[r.URL.Path] {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -116,6 +120,13 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 				return
 			}
 
+			if r.URL.Path == "/" && isPublicMethod(r.Method) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(lockedPage))
+				return
+			}
+
 			writeJSONError(w, http.StatusUnauthorized, "Unauthorized. Provide API key via X-Api-Key header or ?apikey=...")
 		})
 	}
@@ -123,18 +134,6 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 
 func isPublicMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
-}
-
-func isProtectedGETPath(path string) bool {
-	if protectedGETPaths[path] {
-		return true
-	}
-	for _, prefix := range protectedGETPrefixes {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func stripAPIKeyParam(u *url.URL) string {
@@ -151,6 +150,75 @@ func stripAPIKeyParam(u *url.URL) string {
 // isWebSocketUpgrade reports whether the request is a WebSocket upgrade.
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+// isSameOrigin rejects requests a browser sends on behalf of another origin.
+// Non-browser clients (slicers, curl) send neither header and pass.
+func isSameOrigin(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		return err == nil && strings.EqualFold(u.Host, r.Host)
+	}
+	site := r.Header.Get("Sec-Fetch-Site")
+	return site != "same-site" && site != "cross-site"
+}
+
+const reloadPath = "/api/ankerctl/server/reload"
+
+// isForeignReload reports a reload that would be accepted (no key configured, or
+// a session cookie) but did not come from ankerctl's own pages. Requests that
+// carry the key are explicit; requests without any credential get the usual 401.
+func isForeignReload(state AuthState, r *http.Request, apiKey string) bool {
+	if apiKey != "" {
+		if secureEquals(r.Header.Get("X-Api-Key"), apiKey) || secureEquals(r.URL.Query().Get("apikey"), apiKey) {
+			return false
+		}
+		if sm := state.SessionManager(); sm == nil || !sm.IsAuthenticated(r) {
+			return false
+		}
+	}
+	return !hasOwnReferer(r)
+}
+
+func hasOwnReferer(r *http.Request) bool {
+	u, err := url.Parse(r.Referer())
+	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+}
+
+const (
+	maxKeyFailures = 10
+	keyFailWindow  = 5 * time.Minute
+)
+
+// keyThrottle counts wrong API keys per client. Browser sessions send no key
+// and are never locked out.
+type keyThrottle struct {
+	mu      sync.Mutex
+	entries map[string]ipEntry
+}
+
+func newKeyThrottle() *keyThrottle { return &keyThrottle{entries: map[string]ipEntry{}} }
+
+func (t *keyThrottle) locked(client string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[client]
+	if ok && time.Since(e.windowStart) >= keyFailWindow {
+		delete(t.entries, client)
+		return false
+	}
+	return e.count >= maxKeyFailures
+}
+
+func (t *keyThrottle) add(client string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[client]
+	if !ok {
+		e.windowStart = time.Now()
+	}
+	e.count++
+	t.entries[client] = e
 }
 
 func secureEquals(a, b string) bool {

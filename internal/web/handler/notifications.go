@@ -16,6 +16,7 @@ func (h *Handler) NotificationsGet(w http.ResponseWriter, _ *http.Request) {
 	if cfg != nil {
 		apprise = cfg.Notifications.Apprise
 	}
+	apprise.Key = maskSecret(apprise.Key)
 	h.writeJSON(w, http.StatusOK, map[string]any{"apprise": apprise})
 }
 
@@ -40,6 +41,7 @@ func (h *Handler) NotificationsUpdate(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusServiceUnavailable, "config manager unavailable")
 		return
 	}
+	dropPlaceholder(apprisePayload, "key")
 	var updated model.AppriseConfig
 	err := h.cfg.Modify(func(cfg *model.Config) (*model.Config, error) {
 		if cfg == nil {
@@ -54,6 +56,7 @@ func (h *Handler) NotificationsUpdate(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "failed to update settings")
 		return
 	}
+	updated.Key = maskSecret(updated.Key)
 	h.writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "apprise": updated})
 }
 
@@ -94,7 +97,8 @@ func (h *Handler) NotificationsTest(w http.ResponseWriter, r *http.Request) {
 		if v, ok := apprisePayload["server_url"].(string); ok {
 			appriseCfg.ServerURL = v
 		}
-		if v, ok := apprisePayload["key"].(string); ok {
+		// The UI posts the placeholder back for an unchanged key.
+		if v, ok := apprisePayload["key"].(string); ok && v != secretPlaceholder {
 			appriseCfg.Key = v
 		}
 	}

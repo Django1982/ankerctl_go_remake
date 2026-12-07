@@ -412,7 +412,8 @@ func (s *Server) initialize() error {
 	if err != nil {
 		return err
 	}
-	s.sessionManager = mw.NewSessionManager(secret)
+	// The API key is part of the signing key: changing it signs browsers out.
+	s.sessionManager = mw.NewSessionManager(append(secret, s.apiKey...))
 
 	tmpls, err := newTemplates()
 	if err != nil {

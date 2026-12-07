@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/django1982/ankerctl/internal/util"
 	"io"
 	"os/exec"
 	"strconv"
@@ -26,6 +27,8 @@ var (
 // rtspLowLatencyArgs mirrors the Python RTSP_LOW_LATENCY_INPUT_ARGS used to
 // minimise startup latency for RTSP sources. Combined with -rtsp_transport tcp
 // at the call site for RTSP URLs.
+const externalProtocols = "http,https,tcp,tls,rtsp,rtp,udp,crypto"
+
 var rtspLowLatencyArgs = []string{"-fflags", "nobuffer", "-probesize", "32768", "-analyzeduration", "0"}
 
 // MJPEGScale represents the target scaling resolution for an MJPEG stream.
@@ -50,11 +53,11 @@ func scaleFilter(scale MJPEGScale) string {
 // cancelling ctx kills ffmpeg.
 //
 // videoURL must point to the local /video endpoint (e.g.
-// "http://127.0.0.1:4470/video?for_timelapse=1"). When apiKey is non-empty it
-// is sent as an X-Api-Key request header — the URL itself is never modified
+// "http://127.0.0.1:4470/video?for_timelapse=1"). When internalToken is non-empty
+// it is sent as the util.InternalTokenHeader request header — the URL itself is never modified
 // here, callers wishing to embed the key as a query parameter must do so
 // explicitly. Mirrors Python web/camera.py open_printer_mjpeg_stream().
-func PrinterMJPEGCmd(ctx context.Context, videoURL, apiKey string, fps, quality int, scale MJPEGScale) *exec.Cmd {
+func PrinterMJPEGCmd(ctx context.Context, videoURL, internalToken string, fps, quality int, scale MJPEGScale) *exec.Cmd {
 	if fps <= 0 {
 		fps = 5
 	}
@@ -67,9 +70,9 @@ func PrinterMJPEGCmd(ctx context.Context, videoURL, apiKey string, fps, quality 
 		"-nostdin",
 		"-f", "h264",
 	}
-	if apiKey != "" {
+	if internalToken != "" {
 		// HTTP header lines must end with CRLF, per ffmpeg docs.
-		args = append(args, "-headers", "X-Api-Key: "+apiKey+"\r\n")
+		args = append(args, "-headers", util.InternalTokenHeader+": "+internalToken+"\r\n")
 	}
 	args = append(args,
 		"-i", videoURL,
@@ -104,6 +107,7 @@ func ExternalMJPEGCmd(ctx context.Context, inputURL string, scale MJPEGScale) *e
 		args = append(args, rtspLowLatencyArgs...)
 	}
 	args = append(args,
+		"-protocol_whitelist", externalProtocols,
 		"-i", inputURL,
 		"-an", "-sn", "-dn",
 	)
@@ -245,7 +249,7 @@ func SnapshotExternal(ctx context.Context, inputURL, outputPath string) error {
 		args = append(args, "-rtsp_transport", "tcp")
 		args = append(args, rtspLowLatencyArgs...)
 	}
-	args = append(args, "-i", inputURL, "-frames:v", "1", outputPath)
+	args = append(args, "-protocol_whitelist", externalProtocols, "-i", inputURL, "-frames:v", "1", outputPath)
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	out, err := cmd.CombinedOutput()

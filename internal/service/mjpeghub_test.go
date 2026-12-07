@@ -109,7 +109,7 @@ func TestPrinterMJPEGCmd(t *testing.T) {
 			quality:  5,
 			scale:    MJPEGScale{0, 0},
 			apiKey:   "MY_SECRET_KEY",
-			wantArgs: []string{"-headers", "X-Api-Key: MY_SECRET_KEY\r\n"},
+			wantArgs: []string{"-headers", "X-Ankerctl-Internal: MY_SECRET_KEY\r\n"},
 		},
 		{
 			name:       "apiKey empty omits headers arg",
