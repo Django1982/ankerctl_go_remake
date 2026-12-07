@@ -373,7 +373,6 @@ func TestPrinterGCode_UnsafeGCodeBlocking(t *testing.T) {
 		"M104 S200",
 		"M140 S60",
 		"M106 S255",
-		"M84",
 		"M420 V",
 	}
 	for _, code := range safeCodes {

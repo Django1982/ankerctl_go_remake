@@ -10,7 +10,8 @@ import (
 )
 
 var unsafeGCodes = map[string]bool{
-	"G0": true, "G1": true, "G2": true, "G3": true, "G28": true, "G29": true, "G90": true, "G91": true,
+	"G0": true, "G1": true, "G2": true, "G3": true, "G28": true, "G29": true, "G90": true, "G91": true, "G92": true,
+	"M18": true, "M84": true,
 	"M112": true, "M502": true,
 }
 
@@ -18,10 +19,12 @@ var unsafeGCodes = map[string]bool{
 // leading zeros and no space before the first parameter.
 var gcodePattern = regexp.MustCompile(`^(?:N\s*\d+\s*)?([GM])\s*0*(\d+)(.*)$`)
 
+var parenCommentPattern = regexp.MustCompile(`\([^)]*\)`)
+
 var levelingOffPattern = regexp.MustCompile(`S\s*0*(?:\.0*)?(?:[^\d.]|$)`)
 
 func isUnsafeWhilePrinting(line string) bool {
-	m := gcodePattern.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(line)))
+	m := gcodePattern.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(parenCommentPattern.ReplaceAllString(line, " "))))
 	if m == nil {
 		return false
 	}

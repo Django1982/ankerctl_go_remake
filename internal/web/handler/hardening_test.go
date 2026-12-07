@@ -5,7 +5,7 @@ import "testing"
 func TestIsUnsafeWhilePrinting(t *testing.T) {
 	for line, want := range map[string]bool{
 		"G1 X10": true, "G01 X10": true, "g1x10": true, "N10 G28": true, "N10G28*42": true,
-		"G2 X1 I1": true, "G28": true, "M112": true, "M502": true, "M420 S0.0": true,
+		"G2 X1 I1": true, "G28": true, "M112": true, "G92 E0": true, "M18": true, "M84": true, "(x) G28": true, "M502": true, "M420 S0.0": true,
 		"M105": false, "M420 S1": false, "M220 S90": false, "G4 S1": false, "M117 G28": false,
 	} {
 		if got := isUnsafeWhilePrinting(line); got != want {
