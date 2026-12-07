@@ -62,6 +62,10 @@ func BlockUnsupportedDevice(state DeviceState) func(http.Handler) http.Handler {
 }
 
 func isPrinterControlPath(path string) bool {
+	// The OctoPrint status paths start the MQTT service, like the control paths.
+	if path == "/api/printer" || path == "/api/job" {
+		return true
+	}
 	for _, prefix := range printerControlPrefixes {
 		if strings.HasPrefix(path, prefix) {
 			return true

@@ -66,6 +66,8 @@ func (s *Server) registerRoutes() {
 	r.Get("/api/printers", h.PrintersList)
 	r.Post("/api/printers/active", h.PrintersSwitch)
 	r.Post("/api/printers/lan-search", h.LANSearch)
+	r.Get("/api/printer", h.OctoPrinter)
+	r.Get("/api/job", h.OctoJob)
 	r.Post("/api/printer/gcode", h.PrinterGCode)
 	r.Post("/api/printer/control", h.PrinterControl)
 	r.Post("/api/printer/autolevel", h.PrinterAutolevel)
