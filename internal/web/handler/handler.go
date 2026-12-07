@@ -111,6 +111,7 @@ type UnsupportedDeviceChecker interface {
 
 // Handler bundles shared dependencies used by HTTP handlers.
 type Handler struct {
+	octo               octoKeepalive
 	cfg                *config.Manager
 	db                 *db.DB
 	svc                *service.ServiceManager
