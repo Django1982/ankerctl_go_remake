@@ -44,3 +44,13 @@ func TestOctoPrinterWithoutServiceIsConflict(t *testing.T) {
 		t.Errorf("status = %d, want 409", w.Code)
 	}
 }
+
+func TestOctoUnknownStateIsNeverReady(t *testing.T) {
+	if octoStateKnown(map[string]any{"state": -1}) {
+		t.Error("state without any status message must count as unknown")
+	}
+	midPrint := map[string]any{"state": -1, "print_progress": 40}
+	if !octoStateKnown(midPrint) || octoStateText(midPrint, true) != "Printing" {
+		t.Errorf("progress without a state message = %q, want Printing", octoStateText(midPrint, true))
+	}
+}

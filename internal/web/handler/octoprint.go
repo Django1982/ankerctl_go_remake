@@ -40,7 +40,8 @@ func (h *Handler) octoStatus() (map[string]any, bool) {
 	if !ok || time.Since(mqtt.LastMessageTime()) >= octoOnlineTimeout {
 		return map[string]any{}, false
 	}
-	return mqtt.SnapshotState(), true
+	snapshot := mqtt.SnapshotState()
+	return snapshot, octoStateKnown(snapshot)
 }
 
 // OctoPrinter serves GET /api/printer.
@@ -59,9 +60,22 @@ func (h *Handler) OctoJob(w http.ResponseWriter, _ *http.Request) {
 	h.writeJSON(w, http.StatusOK, octoJobPayload(snapshot, online))
 }
 
+// octoStateKnown is false after a (re)connect until the printer has said what it
+// is doing, so that a busy printer is never offered as ready for a new job.
+func octoStateKnown(snapshot map[string]any) bool {
+	if state, ok := intFromAny(snapshot["state"]); ok && state >= 0 {
+		return true
+	}
+	progress, ok := intFromAny(snapshot["print_progress"])
+	return ok && progress > 0
+}
+
 func octoStateText(snapshot map[string]any, online bool) string {
 	if !online {
 		return "Offline"
+	}
+	if state, ok := intFromAny(snapshot["state"]); ok && state < 0 {
+		return "Printing" // only progress seen so far
 	}
 	printState, _, _, _ := buildRuntimePrintState(snapshot)
 	switch printState["print_state"] {
