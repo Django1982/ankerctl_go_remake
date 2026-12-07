@@ -57,6 +57,7 @@ func TestAuth_EmptyAPIKey_AllowsEverything(t *testing.T) {
 			h := Auth(state)(okHandler())
 
 			r := httptest.NewRequest(tt.method, tt.path, nil)
+			r.Host = "localhost"
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 

@@ -30,13 +30,14 @@ func TestAuthHardening(t *testing.T) {
 		{"foreign websocket, no key set", "", "GET", "/ws/ctrl", map[string]string{"Upgrade": "websocket", "Origin": "http://evil.test"}, 403},
 		{"foreign post, no key set", "", "POST", "/api/printer/gcode", map[string]string{"Origin": "http://evil.test"}, 403},
 		{"same-site post without origin", "", "POST", "/api/printer/gcode", map[string]string{"Sec-Fetch-Site": "same-site"}, 403},
-		{"same origin post", "", "POST", "/api/printer/gcode", map[string]string{"Origin": "http://example.com"}, 200},
+		{"same origin post", "", "POST", "/api/printer/gcode", map[string]string{"Origin": "http://localhost"}, 200},
 		{"slicer upload", key, "POST", "/api/files/local", map[string]string{"X-Api-Key": key}, 200},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := Auth(hardeningState{tt.key})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 			req := httptest.NewRequest(tt.method, tt.path, nil)
+			req.Host = "localhost"
 			for k, v := range tt.headers {
 				req.Header.Set(k, v)
 			}

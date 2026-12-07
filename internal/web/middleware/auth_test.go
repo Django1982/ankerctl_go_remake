@@ -27,6 +27,7 @@ func TestAuth_NoAPIKey_AllowsPost(t *testing.T) {
 	h := Auth(state)(okHandler())
 
 	r := httptest.NewRequest(http.MethodPost, "/api/printer/control", nil)
+	r.Host = "localhost"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 

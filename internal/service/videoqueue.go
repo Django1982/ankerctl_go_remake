@@ -331,7 +331,7 @@ func (q *VideoQueue) CaptureSnapshot(ctx context.Context, outputPath string) err
 		return nil
 	}
 
-	fallback := []string{"-loglevel", "error", "-nostdin", "-y", "-i", url, "-frames:v", "1", outputPath}
+	fallback := []string{"-loglevel", "error", "-nostdin", "-y", "-headers", util.InternalTokenHeader + ": " + util.InternalToken() + "\r\n", "-i", url, "-frames:v", "1", outputPath}
 	if err := q.runFFmpeg(ctx, fallback); err != nil {
 		return fmt.Errorf("videoqueue: snapshot ffmpeg failed: %w", err)
 	}

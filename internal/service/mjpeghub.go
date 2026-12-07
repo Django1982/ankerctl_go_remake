@@ -27,7 +27,7 @@ var (
 // rtspLowLatencyArgs mirrors the Python RTSP_LOW_LATENCY_INPUT_ARGS used to
 // minimise startup latency for RTSP sources. Combined with -rtsp_transport tcp
 // at the call site for RTSP URLs.
-const externalProtocols = "http,https,tcp,tls,rtsp,rtp,udp,crypto"
+const externalProtocols = "http,https,httpproxy,tcp,tls,rtsp,rtp,udp,crypto"
 
 var rtspLowLatencyArgs = []string{"-fflags", "nobuffer", "-probesize", "32768", "-analyzeduration", "0"}
 

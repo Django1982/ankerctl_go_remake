@@ -49,7 +49,7 @@ func (sm *SessionManager) SetAuthenticated(w http.ResponseWriter, r *http.Reques
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
+			SameSite: http.SameSiteLaxMode,
 			Secure:   isSecureRequest(r),
 		})
 		return
@@ -66,7 +66,7 @@ func (sm *SessionManager) SetAuthenticated(w http.ResponseWriter, r *http.Reques
 		Value:    valueStr,
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 		Secure:   isSecureRequest(r),
 	})
 }

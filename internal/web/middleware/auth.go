@@ -3,6 +3,7 @@ package middleware
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,7 +56,16 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 				writeJSONError(w, http.StatusForbidden, "Cross-origin request refused")
 				return
 			}
+			// A snapshot GET switches the light on and writes to disk.
+			if r.URL.Path == "/api/snapshot" && headerKey == "" && queryKey == "" && isForeignSubresource(r) {
+				writeJSONError(w, http.StatusForbidden, "Cross-origin request refused")
+				return
+			}
 			if apiKey == "" {
+				if !isTrustedHost(r.Host) {
+					writeJSONError(w, http.StatusForbidden, "Unknown host name. Set an API key or list it in ANKERCTL_ALLOWED_HOSTS.")
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -71,13 +81,15 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 			}
 
 			if headerKey != "" || queryKey != "" {
-				client := clientIP(r)
-				if failures.locked(client) {
+				client := throttleClient(r)
+				if client != "" && failures.locked(client) {
 					writeJSONError(w, http.StatusTooManyRequests, "Too many wrong API keys")
 					return
 				}
 				if !secureEquals(headerKey, apiKey) && !secureEquals(queryKey, apiKey) {
-					failures.add(client)
+					if client != "" {
+						failures.add(client)
+					}
 				}
 			}
 
@@ -213,12 +225,40 @@ func (t *keyThrottle) locked(client string) bool {
 func (t *keyThrottle) add(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for k, v := range t.entries {
+		if time.Since(v.windowStart) >= keyFailWindow {
+			delete(t.entries, k)
+		}
+	}
 	e, ok := t.entries[client]
 	if !ok {
 		e.windowStart = time.Now()
 	}
 	e.count++
 	t.entries[client] = e
+}
+
+// throttleClient names the peer a lockout applies to, or "" when clients cannot
+// be told apart (a local proxy that is not trusted). Behind a trusted proxy the
+// last X-Forwarded-For entry is the one the proxy itself added.
+func throttleClient(r *http.Request) string {
+	xff := r.Header.Get("X-Forwarded-For")
+	if trustProxyEnabled() && xff != "" {
+		parts := strings.Split(xff, ",")
+		return strings.TrimSpace(parts[len(parts)-1])
+	}
+	peer := remoteIP(r)
+	if ip := net.ParseIP(peer); xff != "" && ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	return peer
+}
+
+func isForeignSubresource(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site == "same-site" || site == "cross-site" {
+		return true
+	}
+	return r.Referer() != "" && !hasOwnReferer(r)
 }
 
 func secureEquals(a, b string) bool {

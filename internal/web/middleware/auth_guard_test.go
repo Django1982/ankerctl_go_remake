@@ -14,6 +14,9 @@ const guardKey = "0123456789abcdef"
 
 func serveGuard(h http.Handler, method, path, remote string, headers map[string]string) int {
 	r := httptest.NewRequest(method, path, nil)
+	if strings.HasPrefix(path, "/") {
+		r.Host = "localhost"
+	}
 	if remote != "" {
 		r.RemoteAddr = remote
 	}
@@ -49,7 +52,7 @@ func TestAuth_ReloadNeedsSameOriginReferer(t *testing.T) {
 	}{
 		"image on a foreign page": {"http://evil.test/page", 403},
 		"no referer":              {"", 403},
-		"own page":                {"http://example.com/", 200},
+		"own page":                {"http://localhost/", 200},
 	} {
 		if got := serveGuard(h, "GET", path, "", map[string]string{"Referer": tc.referer}); got != tc.want {
 			t.Errorf("%s: status = %d, want %d", name, got, tc.want)

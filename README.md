@@ -153,7 +153,7 @@ For Docker, set `ANKERCTL_API_KEY` in your `.env` file.
 - `?apikey=` creates a browser session only on `/`; elsewhere it authorizes that single request
 - Ten wrong keys lock the sending address out for five minutes; changing the key signs all browsers out
 
-**Browser protections (always on, also without a key):** writes and WebSocket connections from other web origins are refused. A reverse proxy must pass the original `Host` header through.
+**Browser protections (always on, also without a key):** writes and WebSocket connections from other web origins are refused. A reverse proxy must pass the original `Host` header through. Without a key, requests are also refused when the host name is a public domain (DNS rebinding protection); IP addresses and local names work, others go in `ANKERCTL_ALLOWED_HOSTS`.
 
 ### Printing from PrusaSlicer
 

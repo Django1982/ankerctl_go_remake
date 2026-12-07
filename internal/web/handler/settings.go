@@ -292,6 +292,13 @@ func (h *Handler) SettingsMQTTUpdate(w http.ResponseWriter, r *http.Request) {
 		haPayload = m
 	}
 
+	if cfg, err := h.loadConfig(); err == nil && cfg != nil {
+		ha := cfg.HomeAssistant
+		if keepsSecretForNewTarget(haPayload, "mqtt_password", ha.MQTTPassword, "mqtt_host", ha.MQTTHost) {
+			h.writeError(w, http.StatusBadRequest, "Enter the MQTT password again when changing the broker")
+			return
+		}
+	}
 	dropPlaceholder(haPayload, "mqtt_password")
 
 	var updated model.HomeAssistantConfig

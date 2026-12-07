@@ -142,8 +142,8 @@ func TestPPPPService_Upload(t *testing.T) {
 			defer cancel()
 
 			if tt.cancelCtx {
-				// Cancel quickly so the upload is interrupted mid-transfer.
-				cancelCtx, cancelFn := context.WithTimeout(ctx, 5*time.Millisecond)
+				// An already expired deadline: a short timeout raced the fake upload.
+				cancelCtx, cancelFn := context.WithTimeout(ctx, 0)
 				defer cancelFn()
 				ctx = cancelCtx
 			}
