@@ -171,6 +171,8 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          # Tags such as v1.0.5-rc1 are test builds, not the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             artifacts/ankerctl-*
             artifacts/SHA256SUMS.txt
@@ -200,7 +202,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - uses: docker/build-push-action@v7
         with:
