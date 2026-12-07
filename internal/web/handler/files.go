@@ -94,13 +94,13 @@ func fetchPrinterFilePreview(previewURL string) ([]byte, string, error) {
 	}
 
 	if len(data) > maxPreviewBytes {
-		return nil, "", fmt.Errorf("Preview image is too large")
+		return nil, "", fmt.Errorf("preview image is too large")
 	}
 	// Trust the bytes, not the upstream header: a text/html answer would run
 	// as a page in the ankerctl origin.
 	contentType := http.DetectContentType(data)
 	if !strings.HasPrefix(contentType, "image/") {
-		return nil, "", fmt.Errorf("Preview is not an image")
+		return nil, "", fmt.Errorf("preview is not an image")
 	}
 	return data, contentType, nil
 }

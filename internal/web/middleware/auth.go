@@ -45,7 +45,7 @@ func Auth(state AuthState) func(http.Handler) http.Handler {
 			apiKey := state.APIKey()
 			// Checked before any auth shortcut: it also protects installs without a key.
 			if (!isPublicMethod(r.Method) || isWebSocketUpgrade(r)) &&
-				!(apiKey != "" && secureEquals(r.Header.Get("X-Api-Key"), apiKey)) &&
+				(apiKey == "" || !secureEquals(r.Header.Get("X-Api-Key"), apiKey)) &&
 				!isSameOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "Cross-origin request refused")
 				return

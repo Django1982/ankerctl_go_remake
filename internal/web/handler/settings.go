@@ -62,7 +62,7 @@ func buildWindowsLauncherBat(installDir string) (string, error) {
 	// The path ends up in a batch file, so cmd.exe metacharacters are refused
 	// rather than escaped.
 	if !launcherDirPattern.MatchString(installDir) {
-		return "", fmt.Errorf("Install directory must be an absolute drive or UNC path without special characters such as & | ^ ( ) %% !")
+		return "", fmt.Errorf("install directory must be an absolute drive or UNC path; these characters are not allowed: & | ^ ( ) %% ! and quotes")
 	}
 	escapedDir := installDir
 
