@@ -564,3 +564,36 @@ func TestPPPPService_WaitConnectedSuccess(t *testing.T) {
 		t.Fatal("expected non-nil client from waitConnected")
 	}
 }
+
+func TestPPPPService_RegisterVideoHandlerUnregister(t *testing.T) {
+	svc := newTestPPPPService(newFakePPPPConn())
+
+	// Nil handler returns a safe no-op unregister function.
+	unregNil := svc.RegisterVideoHandler(nil)
+	unregNil()
+
+	var order []int
+	unreg1 := svc.RegisterVideoHandler(func(protocol.VideoFrame) { order = append(order, 1) })
+	unreg2 := svc.RegisterVideoHandler(func(protocol.VideoFrame) { order = append(order, 2) })
+
+	svc.dispatchVideo(protocol.VideoFrame{})
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("first dispatch order = %v, want [1 2]", order)
+	}
+
+	// Unregistering is idempotent and leaves other handlers intact.
+	order = nil
+	unreg1()
+	unreg1()
+	svc.dispatchVideo(protocol.VideoFrame{})
+	if len(order) != 1 || order[0] != 2 {
+		t.Fatalf("after unreg1 order = %v, want [2]", order)
+	}
+
+	order = nil
+	unreg2()
+	svc.dispatchVideo(protocol.VideoFrame{})
+	if len(order) != 0 {
+		t.Fatalf("after unreg2 order = %v, want empty", order)
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/django1982/ankerctl/internal/pppp/protocol"
 )
 
 type mockVideoController struct {
@@ -223,5 +225,89 @@ func TestScrubURLCredentials(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type mockVideoRegistrarController struct {
+	mockVideoController
+	pppp     *PPPPService
+	startErr error
+}
+
+func (m *mockVideoRegistrarController) StartLive(ctx context.Context, mode int) error {
+	if m.startErr != nil {
+		return m.startErr
+	}
+	return m.mockVideoController.StartLive(ctx, mode)
+}
+
+func (m *mockVideoRegistrarController) RegisterVideoHandler(fn func(protocol.VideoFrame)) func() {
+	return m.pppp.RegisterVideoHandler(fn)
+}
+
+func TestVideoQueueStartStopDoesNotDuplicateVideoHandlers(t *testing.T) {
+	pppp := newTestPPPPService(newFakePPPPConn())
+	ctrl := &mockVideoRegistrarController{pppp: pppp}
+	q := NewVideoQueue(ctrl, nil)
+	q.VideoEnabledField = true
+
+	// Simulate three off/on cycles.
+	for i := 0; i < 3; i++ {
+		if err := q.WorkerStart(); err != nil {
+			t.Fatalf("cycle %d WorkerStart: %v", i+1, err)
+		}
+		if i < 2 {
+			q.WorkerStop()
+		}
+	}
+
+	// Dispatch a single video frame — it must be queued exactly once, not 3x.
+	pppp.dispatchVideo(protocol.VideoFrame{
+		Xzyh: protocol.Xzyh{
+			Cmd:  protocol.P2PCmdVideoFrame,
+			Data: []byte{0x00, 0x00, 0x00, 0x01, 0x65},
+		},
+	})
+	if got := len(q.frameCh); got != 1 {
+		t.Fatalf("queued frames after 3 cycles = %d, want 1", got)
+	}
+	<-q.frameCh
+
+	// After WorkerStop, frames must no longer be delivered to this VideoQueue.
+	q.WorkerStop()
+	pppp.dispatchVideo(protocol.VideoFrame{
+		Xzyh: protocol.Xzyh{
+			Cmd:  protocol.P2PCmdVideoFrame,
+			Data: []byte{0x00, 0x00, 0x00, 0x01, 0x41},
+		},
+	})
+	if got := len(q.frameCh); got != 0 {
+		t.Fatalf("queued frames after WorkerStop = %d, want 0", got)
+	}
+}
+
+func TestVideoQueueStartLiveErrorUnregistersVideoHandler(t *testing.T) {
+	pppp := newTestPPPPService(newFakePPPPConn())
+	ctrl := &mockVideoRegistrarController{
+		pppp:     pppp,
+		startErr: errors.New("start live failed"),
+	}
+	q := NewVideoQueue(ctrl, nil)
+	q.VideoEnabledField = true
+
+	if err := q.WorkerStart(); err == nil {
+		t.Fatal("WorkerStart() = nil, want error")
+	}
+
+	// Failed WorkerStart does not invoke WorkerStop, so the handler must
+	// already be unregistered.
+	pppp.dispatchVideo(protocol.VideoFrame{
+		Xzyh: protocol.Xzyh{
+			Cmd:  protocol.P2PCmdVideoFrame,
+			Data: []byte{0x00, 0x00, 0x00, 0x01, 0x65},
+		},
+	})
+	if got := len(q.frameCh); got != 0 {
+		t.Fatalf("queued frames after failed WorkerStart = %d, want 0", got)
 	}
 }

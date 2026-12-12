@@ -34,6 +34,11 @@ type ppppConn interface {
 
 type ppppClientFactory func(ctx context.Context) (ppppConn, error)
 
+type videoHandlerEntry struct {
+	id uint64
+	fn func(protocol.VideoFrame)
+}
+
 // PPPPService manages the LAN PPPP connection and XZYH dispatch.
 type PPPPService struct {
 	BaseWorker
@@ -52,10 +57,11 @@ type PPPPService struct {
 	database     *db.DB
 	printerIndex int
 
-	handlersMu    sync.RWMutex
-	handlers      map[byte][]func([]byte)
-	videoHandlers []func(protocol.VideoFrame)
-	aabbHandlers  map[byte][]func(protocol.Aabb, []byte)
+	handlersMu         sync.RWMutex
+	handlers           map[byte][]func([]byte)
+	videoHandlers      []videoHandlerEntry
+	nextVideoHandlerID uint64
+	aabbHandlers       map[byte][]func(protocol.Aabb, []byte)
 }
 
 // NewPPPPService creates a PPPP service.
@@ -139,14 +145,30 @@ func (s *PPPPService) RegisterXzyhHandler(channel byte, fn func([]byte)) {
 	s.handlersMu.Unlock()
 }
 
-// RegisterVideoHandler registers a handler for 64-byte video frames (channel 1).
-func (s *PPPPService) RegisterVideoHandler(fn func(protocol.VideoFrame)) {
+// RegisterVideoHandler registers a handler for 64-byte video frames (channel 1)
+// and returns an idempotent unregister function.
+func (s *PPPPService) RegisterVideoHandler(fn func(protocol.VideoFrame)) func() {
 	if fn == nil {
-		return
+		return func() {}
 	}
 	s.handlersMu.Lock()
-	s.videoHandlers = append(s.videoHandlers, fn)
+	s.nextVideoHandlerID++
+	id := s.nextVideoHandlerID
+	s.videoHandlers = append(s.videoHandlers, videoHandlerEntry{id: id, fn: fn})
 	s.handlersMu.Unlock()
+
+	return func() {
+		s.handlersMu.Lock()
+		defer s.handlersMu.Unlock()
+		for i, entry := range s.videoHandlers {
+			if entry.id == id {
+				copy(s.videoHandlers[i:], s.videoHandlers[i+1:])
+				s.videoHandlers[len(s.videoHandlers)-1] = videoHandlerEntry{}
+				s.videoHandlers = s.videoHandlers[:len(s.videoHandlers)-1]
+				return
+			}
+		}
+	}
 }
 
 // RegisterAabbHandler registers a handler for AABB frames on the given channel.
@@ -749,7 +771,10 @@ func (s *PPPPService) dispatchXzyh(channel byte, payload []byte) {
 
 func (s *PPPPService) dispatchVideo(vf protocol.VideoFrame) {
 	s.handlersMu.RLock()
-	handlers := append([]func(protocol.VideoFrame){}, s.videoHandlers...)
+	handlers := make([]func(protocol.VideoFrame), len(s.videoHandlers))
+	for i, entry := range s.videoHandlers {
+		handlers[i] = entry.fn
+	}
 	s.handlersMu.RUnlock()
 
 	for _, h := range handlers {

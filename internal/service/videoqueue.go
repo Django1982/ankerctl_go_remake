@@ -71,7 +71,7 @@ type PPPPLifecycleController interface {
 // PPPPVideoRegistrar allows VideoQueue to register a frame handler directly
 // with the PPPP service. Implemented by PPPPService.
 type PPPPVideoRegistrar interface {
-	RegisterVideoHandler(fn func(protocol.VideoFrame))
+	RegisterVideoHandler(fn func(protocol.VideoFrame)) func()
 }
 
 // Compile-time assertion: PPPPService must satisfy both PPPP lifecycle interfaces.
@@ -124,6 +124,7 @@ type VideoQueue struct {
 	lightController SnapshotLightController
 	ppppLifecycle   PPPPLifecycleController
 	ppppRegistrar   PPPPVideoRegistrar
+	unregisterVideo func()
 	runFFmpeg       ffmpegRunner
 
 	VideoEnabledField bool
@@ -387,15 +388,20 @@ func (q *VideoQueue) WorkerStart() error {
 	}
 
 	if ppppReg != nil {
-		ppppReg.RegisterVideoHandler(func(vf protocol.VideoFrame) {
+		q.clearVideoHandler()
+		unreg := ppppReg.RegisterVideoHandler(func(vf protocol.VideoFrame) {
 			if vf.Cmd == protocol.P2PCmdVideoFrame {
 				q.FeedFrame(vf.Data)
 			}
 		})
+		q.mu.Lock()
+		q.unregisterVideo = unreg
+		q.mu.Unlock()
 	}
 
 	if profile.Live {
 		if err := controller.StartLive(context.Background(), profile.LiveMode); err != nil {
+			q.clearVideoHandler()
 			return fmt.Errorf("videoqueue: start live: %w", err)
 		}
 	}
@@ -469,7 +475,18 @@ func (q *VideoQueue) WorkerRun(ctx context.Context) error {
 	}
 }
 
+func (q *VideoQueue) clearVideoHandler() {
+	q.mu.Lock()
+	unreg := q.unregisterVideo
+	q.unregisterVideo = nil
+	q.mu.Unlock()
+	if unreg != nil {
+		unreg()
+	}
+}
+
 func (q *VideoQueue) WorkerStop() {
+	q.clearVideoHandler()
 	q.mu.RLock()
 	controller := q.controller
 	q.mu.RUnlock()
