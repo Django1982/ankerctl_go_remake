@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/django1982/ankerctl/internal/model"
+	"github.com/django1982/ankerctl/internal/service"
 )
 
 func TestParseListen(t *testing.T) {
@@ -124,4 +128,80 @@ func TestResolvedListenDefaults(t *testing.T) {
 	if got := resolvedListenPort(""); got <= 0 {
 		t.Fatalf("resolvedListenPort() = %d, want > 0", got)
 	}
+}
+
+type noopService struct {
+	service.BaseWorker
+}
+
+func newNoopService(name string) *noopService {
+	s := &noopService{BaseWorker: service.NewBaseWorker(name)}
+	s.BindHooks(s)
+	return s
+}
+
+func (s *noopService) WorkerInit()           {}
+func (s *noopService) WorkerStart() error    { return nil }
+func (s *noopService) WorkerStop()           {}
+func (s *noopService) WorkerRun(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+func TestAutoStartServices(t *testing.T) {
+	t.Run("borrows homeassistant when enabled", func(t *testing.T) {
+		sm := service.NewServiceManager()
+		defer sm.Shutdown()
+
+		ha := service.NewHomeAssistantService(model.HomeAssistantConfig{}, "SN123", "TestM5", nil)
+		sm.Register(newNoopService("notifications"))
+		sm.Register(newNoopService("timelapse"))
+		sm.Register(ha)
+
+		autoStartServices(sm, true, true)
+
+		if got := sm.Refs("notifications"); got != 1 {
+			t.Fatalf("notifications refs = %d, want 1", got)
+		}
+		if got := sm.Refs("timelapse"); got != 1 {
+			t.Fatalf("timelapse refs = %d, want 1", got)
+		}
+		if got := sm.Refs(ha.Name()); got != 1 {
+			t.Fatalf("%s refs = %d, want 1", ha.Name(), got)
+		}
+	})
+
+	t.Run("skips homeassistant when disabled", func(t *testing.T) {
+		sm := service.NewServiceManager()
+		defer sm.Shutdown()
+
+		ha := service.NewHomeAssistantService(model.HomeAssistantConfig{}, "SN123", "TestM5", nil)
+		sm.Register(newNoopService("notifications"))
+		sm.Register(newNoopService("timelapse"))
+		sm.Register(ha)
+
+		autoStartServices(sm, true, false)
+
+		if got := sm.Refs(ha.Name()); got != 0 {
+			t.Fatalf("%s refs = %d, want 0", ha.Name(), got)
+		}
+	})
+
+	t.Run("skips all services when printer unsupported", func(t *testing.T) {
+		sm := service.NewServiceManager()
+		defer sm.Shutdown()
+
+		ha := service.NewHomeAssistantService(model.HomeAssistantConfig{}, "SN123", "TestM5", nil)
+		sm.Register(newNoopService("notifications"))
+		sm.Register(newNoopService("timelapse"))
+		sm.Register(ha)
+
+		autoStartServices(sm, false, true)
+
+		for _, name := range []string{"notifications", "timelapse", ha.Name()} {
+			if got := sm.Refs(name); got != 0 {
+				t.Fatalf("%s refs = %d, want 0", name, got)
+			}
+		}
+	})
 }
