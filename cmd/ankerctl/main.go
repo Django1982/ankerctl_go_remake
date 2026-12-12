@@ -190,21 +190,7 @@ func runWebserver() error {
 	// Auto-start always-on services only for supported printers.
 	// For unsupported devices the service objects are registered (so the web layer
 	// can query them), but never started — they remain dormant.
-	if activePrinterSupported {
-		if _, err := sm.Borrow("notifications"); err != nil {
-			slog.Warn("failed to start notification service", "err", err)
-		}
-		if _, err := sm.Borrow("timelapse"); err != nil {
-			slog.Warn("failed to start timelapse service", "err", err)
-		}
-		if haEnabled {
-			if _, err := sm.Borrow("ha"); err != nil {
-				slog.Warn("failed to start Home Assistant service", "err", err)
-			}
-		}
-	} else {
-		slog.Info("services not started: active printer is unsupported")
-	}
+	autoStartServices(sm, activePrinterSupported, haEnabled)
 
 	// 5. Startup config validation + auto-repair (background, non-blocking).
 	checkAndRepairConfig(cfgMgr, printerIdx, database)
@@ -702,4 +688,22 @@ func trimIPv6Brackets(host string) string {
 	host = strings.TrimPrefix(host, "[")
 	host = strings.TrimSuffix(host, "]")
 	return host
+}
+
+func autoStartServices(sm *service.ServiceManager, activePrinterSupported, haEnabled bool) {
+	if !activePrinterSupported {
+		slog.Info("services not started: active printer is unsupported")
+		return
+	}
+	if _, err := sm.Borrow("notifications"); err != nil {
+		slog.Warn("failed to start notification service", "err", err)
+	}
+	if _, err := sm.Borrow("timelapse"); err != nil {
+		slog.Warn("failed to start timelapse service", "err", err)
+	}
+	if haEnabled {
+		if _, err := sm.Borrow("homeassistant"); err != nil {
+			slog.Warn("failed to start Home Assistant service", "err", err)
+		}
+	}
 }
