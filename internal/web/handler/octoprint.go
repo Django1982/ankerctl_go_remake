@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -134,4 +136,87 @@ func octoJobPayload(snapshot map[string]any, online bool) map[string]any {
 		},
 		"state": text,
 	}
+}
+
+// OctoSettings serves GET /api/settings. Slicer plugins such as Cura's use it to
+// check the API key, so it only lists the features ankerctl has.
+func (h *Handler) OctoSettings(w http.ResponseWriter, _ *http.Request) {
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"api":     map[string]any{},
+		"feature": map[string]any{"sdSupport": false},
+		"webcam":  map[string]any{"webcamEnabled": false, "streamUrl": "", "snapshotUrl": ""},
+		"plugins": map[string]any{},
+	})
+}
+
+// octoFileLocation is the resource URL that OctoPrint clients expect after an upload.
+func octoFileLocation(r *http.Request, name string) string {
+	return "http://" + r.Host + "/api/files/local/" + url.PathEscape(name)
+}
+
+// octoJobAction maps an OctoPrint job command to "pause", "resume" or "cancel",
+// or to "" if the printer's state doesn't allow it. known is false for commands
+// that OctoPrint doesn't have. Starting a job isn't supported: files are printed
+// as they are uploaded.
+func octoJobAction(state, command, action string) (result string, known bool) {
+	switch command {
+	case "cancel":
+		if state == "Printing" || state == "Paused" {
+			return "cancel", true
+		}
+		return "", true
+	case "pause":
+		switch action {
+		case "", "toggle", "pause", "resume":
+		default:
+			return "", false
+		}
+		if state == "Printing" && action != "resume" {
+			return "pause", true
+		}
+		if state == "Paused" && action != "pause" {
+			return "resume", true
+		}
+		return "", true
+	case "start", "restart":
+		return "", true
+	}
+	return "", false
+}
+
+// OctoJobCommand serves POST /api/job, which Cura's pause and cancel buttons use.
+func (h *Handler) OctoJobCommand(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Command string `json:"command"`
+		Action  string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		h.writeError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+	snapshot, online := h.octoStatus()
+	action, known := octoJobAction(octoStateText(snapshot, online), body.Command, body.Action)
+	if !known {
+		h.writeError(w, http.StatusBadRequest, "Unknown command")
+		return
+	}
+	mqtt, ok := h.octoMqtt()
+	if action == "" || !ok {
+		h.writeError(w, http.StatusConflict, "Not possible in the printer's current state")
+		return
+	}
+	var err error
+	switch action {
+	case "pause":
+		err = mqtt.PausePrint(r.Context())
+	case "resume":
+		err = mqtt.ResumePrint(r.Context())
+	case "cancel":
+		err = mqtt.StopPrint(r.Context())
+	}
+	if err != nil {
+		h.writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
