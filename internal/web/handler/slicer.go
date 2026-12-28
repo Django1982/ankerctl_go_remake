@@ -123,6 +123,7 @@ func (h *Handler) SlicerUpload(w http.ResponseWriter, r *http.Request) {
 		cfgRate = cfg.UploadRateMbps
 	}
 	effectiveRate, rateSource := model.ResolveUploadRateMbpsWithSource(cfgRate, 0)
+	w.Header().Set("Location", octoFileLocation(r, hdr.Filename))
 	h.writeJSON(w, http.StatusOK, map[string]any{
 		"status":             "ok",
 		"upload_rate_mbps":   effectiveRate,
