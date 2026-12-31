@@ -15,6 +15,16 @@
                         <i class="bi-camera-video px-1"></i> Enable Video
                     </button>
                 </div>
+                {{else}}
+                <div class="card mb-3">
+                    <div class="card-body text-center">
+                        <p class="display-1">
+                            <i class="bi-camera-video-off"></i>
+                        </p>
+                        <p class="display-6">Camera not available</p>
+                    </div>
+                </div>
+                {{end}}
 
                 <!-- Printer Control Card -->
                 <div class="card mb-3">
@@ -103,16 +113,6 @@
                         </div>
                     </div>
                 </div>
-                {{else}}
-                <div class="card">
-                    <div class="card-body text-center">
-                        <p class="display-1">
-                            <i class="bi-camera-video-off"></i>
-                        </p>
-                        <p class="display-6">Camera not available</p>
-                    </div>
-                </div>
-                {{end}}
                 <!-- Temperature Graph -->
                 <div class="card mt-3">
                     <div class="card-header fs-6 d-flex justify-content-between align-items-center"
